@@ -9,7 +9,9 @@
 #include "sstable/block_index.h"
 #include "sstable/block_reader_cache.h"
 #include "sstable/lru_block_item.h"
+#include "sstable/lru_table_item.h"
 #include "sstable/table_reader.h"
+#include "sstable/table_reader_iterator.h"
 
 // libC++
 #include <chrono>
@@ -226,6 +228,118 @@ TEST(BlockCacheShardTest, BlockIsCachedByOnlyOneShard) {
       item->Unref();
     }
   }
+
+  db.reset();
+  fs::remove_all(DbDirectory(db_name));
+}
+
+// An iterator of a table (compaction) only asks the shard that is responsible
+// for a block. It must still find blocks that are in cache.
+TEST(BlockCacheShardTest, TableReaderIteratorUsesCachedBlocks) {
+  const std::string db_name = "test_block_cache_shard_iterator";
+  fs::remove_all(DbDirectory(db_name));
+
+  auto db = std::make_unique<db::DBImpl>(true /*is_testing*/);
+  ASSERT_TRUE(db->LoadDB(db_name));
+
+  const int num_keys = 70;
+  for (int i = 0; i < num_keys; i++) {
+    db->Put(Key(i), Value(i));
+  }
+
+  const size_t manifest_size_before_flush = ManifestSize(db_name);
+  db->ForceFlushMemTable();
+  ASSERT_TRUE(WaitUntil([&]() {
+    return ManifestSize(db_name) > manifest_size_before_flush;
+  })) << "Flush didn't finish";
+  ASSERT_TRUE(WaitUntil([&]() { return db->GetImmutableMemTables().empty(); }))
+      << "Immutable memtables weren't released";
+
+  const std::vector<std::vector<std::shared_ptr<db::SSTMetadata>>>
+      sst_metadata = db->GetVersionManager()
+                         ->GetLatestVersion()
+                         ->GetImmutableSSTMetadata();
+  ASSERT_EQ(sst_metadata[0].size(), 1);
+  const SSTId table_id = sst_metadata[0][0]->table_id;
+  std::unique_ptr<sstable::TableReader> table_reader =
+      sstable::CreateAndSetupDataForTableReader(
+          db->GetDBPath() + std::to_string(table_id) + ".sst", table_id,
+          sst_metadata[0][0]->file_size);
+  ASSERT_TRUE(table_reader);
+  // Offsets are copied, table reader is given to the iterator below
+  std::vector<BlockOffset> block_offsets;
+  for (const sstable::BlockIndex &block_index : table_reader->GetBlockIndex()) {
+    block_offsets.push_back(block_index.GetBlockStartOffset());
+  }
+  ASSERT_GE(block_offsets.size(), 2);
+
+  const std::vector<std::unique_ptr<sstable::BlockReaderCache>> &caches =
+      db->GetBlockReaderCache();
+
+  // Ref count of a block that is in cache, not counting the reference that
+  // this function takes. Return -1 if the block isn't in cache.
+  auto ref_count_of_block = [&](size_t index) -> int64_t {
+    const std::pair<SSTId, BlockOffset> block_info = {table_id,
+                                                      block_offsets[index]};
+    std::shared_ptr<sstable::LRUBlockItem> item =
+        sstable::GetBlockReaderCacheOfBlock(caches, block_info)
+            ->GetLRUBlockItem(block_info);
+    if (!item) {
+      return -1;
+    }
+
+    const int64_t ref_count = item->GetRefCount() - 1;
+    item->Unref();
+    return ref_count;
+  };
+  auto all_blocks_are_cached_and_unused = [&]() {
+    for (size_t i = 0; i < block_offsets.size(); i++) {
+      if (ref_count_of_block(i) != 0) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // Read every key, so all blocks are in cache. They are added and released
+  // by background threads.
+  for (int i = 0; i < num_keys; i++) {
+    ASSERT_EQ(db->Get(Key(i)).type, db::ValueType::PUT) << Key(i);
+  }
+  ASSERT_TRUE(WaitUntil(all_blocks_are_cached_and_unused));
+
+  {
+    auto lru_table_item = std::make_shared<sstable::LRUTableItem>(
+        table_id, std::move(table_reader), db->GetTableReaderCache());
+    // Hold a reference as the cache would do, the iterator releases it
+    lru_table_item->IncRef();
+    sstable::TableReaderIterator iterator(caches, lru_table_item);
+
+    // The iterator uses the block that is in cache (and holds a reference to
+    // it) instead of loading its own copy from disk
+    iterator.SeekToFirst();
+    ASSERT_TRUE(iterator.IsValid());
+    EXPECT_EQ(iterator.GetKey(), Key(0));
+    EXPECT_EQ(ref_count_of_block(0), 1);
+    EXPECT_EQ(ref_count_of_block(1), 0);
+
+    iterator.SeekToLast();
+    ASSERT_TRUE(iterator.IsValid());
+    EXPECT_EQ(iterator.GetKey(), Key(num_keys - 1));
+    EXPECT_EQ(ref_count_of_block(0), 0);
+    EXPECT_EQ(ref_count_of_block(block_offsets.size() - 1), 1);
+
+    // All keys are still found through the iterator
+    int num_keys_found = 0;
+    for (iterator.SeekToFirst(); iterator.IsValid(); iterator.Next()) {
+      EXPECT_EQ(iterator.GetKey(), Key(num_keys_found));
+      EXPECT_EQ(iterator.GetValue(), Value(num_keys_found));
+      num_keys_found++;
+    }
+    EXPECT_EQ(num_keys_found, num_keys);
+  }
+  // The iterator released its blocks
+  EXPECT_TRUE(all_blocks_are_cached_and_unused());
 
   db.reset();
   fs::remove_all(DbDirectory(db_name));
