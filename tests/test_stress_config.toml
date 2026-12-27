@@ -24,8 +24,13 @@ TOTAL_BG_THREADS = 12
 # Total number of Table cached
 TOTAL_TABLES_CACHE = 1000 # This should be less than limitation of file descriptors
 
-# Total number of Blocks in each cache
+# Total number of Blocks in each cache (capacity of one shard of block cache).
+# Block data kept by a full block cache is about
+#   TOTAL_BLOCKS_CACHE * TOTAL_BLOCKS_EACH_CACHE * SST_BLOCK_SIZE
+#   = 5 * 20000 * 4KB = 400MB
+# It is more than that when entries are large: a block is only finished when
+# it has reached SST_BLOCK_SIZE.
 TOTAL_BLOCKS_EACH_CACHE = 20000
 
-# Total number of Block cache
+# Total number of Block cache (number of shards of block cache)
 TOTAL_BLOCKS_CACHE = 5
