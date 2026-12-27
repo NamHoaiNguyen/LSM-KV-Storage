@@ -234,8 +234,10 @@ TEST(LevelScoresAfterReopenTest, OnlyLevel0HasScore) {
 }
 
 // Same starting state, but level 0 has more SSTs than the compaction trigger
-// and they don't overlap, so each compaction takes only one of them. Level 0
-// must be compacted until it is below the trigger.
+// and they don't overlap, so each compaction takes only one of them. Key
+// range of the level-1 SST covers keys of all level-0 SSTs, so that SST is
+// part of every compaction. Level 0 must be compacted until it is below the
+// trigger.
 //
 // Before the fix, the first compaction brought score of level 0 down to the
 // stale score of level 1. From there level 1 was always picked, nothing was
@@ -244,6 +246,8 @@ TEST(LevelScoresAfterReopenTest, Level0IsCompactedBelowTrigger) {
   const std::string db_name = "test_level_scores_after_reopen_lvl0";
   fs::remove_all(DbDirectory(db_name));
 
+  // Keys of level-0 SSTs: k10, k11, ... All of them are inside [k00, k99],
+  // the key range of the level-1 SST.
   auto make_key = [](int index) { return "k" + std::to_string(10 + index); };
 
   int compaction_trigger = 0;
@@ -257,7 +261,8 @@ TEST(LevelScoresAfterReopenTest, Level0IsCompactedBelowTrigger) {
 
     VersionEdit version_edit(db->GetConfig()->GetSSTNumLvels());
     TxnId last_txn_id = 0;
-    ASSERT_NO_FATAL_FAILURE(BuildSst(db.get(), 1 /*level*/, {{"a1", "l1_a1"}},
+    ASSERT_NO_FATAL_FAILURE(BuildSst(db.get(), 1 /*level*/,
+                                     {{"k00", "l1_k00"}, {"k99", "l1_k99"}},
                                      &last_txn_id, &version_edit));
     for (int i = 0; i < num_lvl0_ssts; i++) {
       const std::string key = make_key(i);
@@ -284,10 +289,10 @@ TEST(LevelScoresAfterReopenTest, Level0IsCompactedBelowTrigger) {
   db->Put(new_key, "l0_" + new_key);
   ASSERT_NO_FATAL_FAILURE(FlushToNewSst(db.get()));
 
-  // Each compaction merges the oldest level-0 SST and the level-1 SST into
-  // one level-1 SST, so DB has one SST less after each of them. Compaction
-  // goes on until level 0 is below the trigger: "trigger - 1" level-0 SSTs
-  // and 1 level-1 SST are left.
+  // Each compaction merges the oldest level-0 SST and the level-1 SST, which
+  // overlaps with it, into one level-1 SST. So DB has one SST less after each
+  // of them. Compaction goes on until level 0 is below the trigger:
+  // "trigger - 1" level-0 SSTs and 1 level-1 SST are left.
   const size_t num_ssts_expected = compaction_trigger;
   EXPECT_TRUE(WaitUntil([&]() {
     return CountSstFiles(db.get()) == num_ssts_expected;
@@ -301,7 +306,8 @@ TEST(LevelScoresAfterReopenTest, Level0IsCompactedBelowTrigger) {
   EXPECT_FALSE(db->GetVersionManager()->NeedSSTCompaction());
 
   // Data is not affected
-  EXPECT_EQ(db->Get("a1").value, "l1_a1");
+  EXPECT_EQ(db->Get("k00").value, "l1_k00");
+  EXPECT_EQ(db->Get("k99").value, "l1_k99");
   for (int i = 0; i <= num_lvl0_ssts; i++) {
     const std::string key = make_key(i);
     EXPECT_EQ(db->Get(key).value, "l0_" + key) << key;
