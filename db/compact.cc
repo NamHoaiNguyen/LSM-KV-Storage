@@ -134,8 +134,12 @@ Compact::GetOverlappingSSTLvl0(std::string_view smallest_key,
     }
 
     // Because smallest key and/or smallest key is updated, need another call to
-    // get all overlapping SST lvl0 files
-    GetOverlappingSSTLvl0(smallest_key, largest_key, oldest_sst_index);
+    // get all overlapping SST lvl0 files.
+    // NOTE: That call can update smallest key and/or largest key again, so its
+    // result MUST be returned. Otherwise the caller gets a range that doesn't
+    // cover all files in files_need_compaction_[0] and misses overlapping SST
+    // files at next level.
+    return GetOverlappingSSTLvl0(smallest_key, largest_key, oldest_sst_index);
   }
 
   return {smallest_key, largest_key};
