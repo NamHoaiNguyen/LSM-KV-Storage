@@ -75,11 +75,43 @@ DBImpl::DBImpl(bool is_testing)
 }
 
 DBImpl::~DBImpl() {
+  // Background jobs (flush, compaction, cleanup, caches) are executed by
+  // threads of thread pools and they use data of this object (memtables,
+  // versions, caches, manifest, mutexes, ...). So ALL of them must be finished
+  // BEFORE any of that data is destroyed.
+
+  // 1. Don't schedule new background works anymore and wake up the thread that
+  // cleans trash files. shutdown_ MUST be changed while holding
+  // trash_files_mutex_. Otherwise that thread, which has just checked it but
+  // hasn't started waiting yet, would miss the notification and sleep forever.
+  {
+    std::scoped_lock lock(trash_files_mutex_);
+    shutdown_.store(true);
+  }
+  trash_files_cv_.notify_all();
+
+  // 2. Background thread of table reader cache is executed by thread_pool_,
+  // stop it to let thread_pool_ be able to shut down. Jobs that are still
+  // running can keep using the cache (look up/add victim), they just don't get
+  // help from its background thread.
+  table_reader_cache_->Shutdown();
+
+  // 3. Wait until all remaining jobs (flush, compaction, removing obsolete
+  // versions/files, ... including jobs that are enqueued by those jobs) are
+  // finished, then stop all threads. Block reader caches are still fully
+  // working at this point.
+  thread_pool_->Shutdown();
+
+  // 4. Nobody uses block reader caches anymore, stop their background threads
+  for (auto &block_reader_cache : block_reader_cache_) {
+    block_reader_cache->Shutdown();
+  }
+  block_cache_thread_pool_->Shutdown();
+
+  // 5. No background thread is alive from now on, it is safe to destroy
+  // everything
   block_reader_cache_.clear();
   table_reader_cache_.reset();
-
-  shutdown_ = true;
-  trash_files_cv_.notify_one();
 }
 
 bool DBImpl::LoadDB(std::string_view dbname) {
@@ -367,6 +399,12 @@ void DBImpl::FlushMemTableJob(uint64_t version, int num_flush_memtables) {
   all_done.wait();
 
   if (total_flushed_memtable > version_edit->GetImmutableNewFiles().size()) {
+    if (shutdown_) {
+      // DB is closing. Give up instead of retrying forever, otherwise DB
+      // would never be able to close.
+      return;
+    }
+
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     thread_pool_->Enqueue(&DBImpl::FlushMemTableJob, this, version,
                           num_flush_memtables);
@@ -377,7 +415,7 @@ void DBImpl::FlushMemTableJob(uint64_t version, int num_flush_memtables) {
   version_edit->SetSequenceNumber(sequence_number_);
 
   // Apply versionEdit to manifest and fsync to persist data
-  if (!AddChangesToManifest(version_edit.get())) {
+  if (!AddChangesToManifest(version_edit.get()) && !shutdown_) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     thread_pool_->Enqueue(&DBImpl::FlushMemTableJob, this, version,
                           num_flush_memtables);
@@ -536,6 +574,12 @@ bool DBImpl::AddChangesToManifest(const VersionEdit *version_edit) {
 }
 
 void DBImpl::MaybeScheduleCompaction() {
+  if (shutdown_) {
+    // DB is closing, don't start new compaction. Compaction that is running
+    // (if any) is waited by destructor.
+    return;
+  }
+
   if (background_compaction_scheduled_.load()) {
     // only 1 compaction happens at a moment. This condition is highest
     // privilege
