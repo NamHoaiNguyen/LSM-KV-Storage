@@ -9,6 +9,7 @@
 #include <cassert>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <list>
 #include <map>
 #include <memory>
@@ -36,7 +37,7 @@ class BlockReaderCache {
 public:
   BlockReaderCache(int capacity, const kvs::ThreadPool *const thread_pool);
 
-  // ~BlockReaderCache() = default;
+  // Call Shutdown()
   ~BlockReaderCache();
 
   // No copy allowed
@@ -61,6 +62,11 @@ public:
                          const TableReader *const table_reader) const;
 
   void AddVictim(std::pair<SSTId, BlockOffset> block_info) const;
+
+  // Stop background thread and wait until it has really finished. After this
+  // method returns, no thread of thread pool touches this object anymore.
+  // It is safe to call this method many times, but NOT concurrently.
+  void Shutdown();
 
 private:
   // NOT THREAD-SAFE
@@ -118,6 +124,9 @@ private:
 
   // kvs::ThreadPool *thread_pool_;
   const kvs::ThreadPool *const thread_pool_;
+
+  // Become ready when background thread (ExecuteBgThread) has finished
+  std::future<void> bg_thread_done_;
 };
 
 } // namespace sstable
