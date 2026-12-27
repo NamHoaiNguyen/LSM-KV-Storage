@@ -70,21 +70,23 @@ jobs:
       # - test_block: BlockReaderIterator waits a fixed 5 seconds for a flush,
       #   which isn't always enough when the build is instrumented
       # - test_compact: needs too much time and memory when instrumented
-      # - test_memtable: LargeScalePutAndGet didn't finish in 10 minutes when
-      #   instrumented
       # - test_db, test_version, test_sst, test_mergeIterator, test_skiplist:
       #   have not been tried under AddressSanitizer yet
       ASAN_TESTS: >-
         test_config
         test_manifest
+        test_memtable
         test_skiplist_iterator_seek
         test_stale_read_after_flush
         test_empty_value
         test_compact_key_lifetime
         test_thread_pool
         test_db_shutdown
+      # detect_stack_use_after_return=0: this check makes the tests far too
+      # slow (MemTableTest.LargeScalePutAndGet needs 2 seconds without it and
+      # more than 15 minutes with it).
       # TODO: Remove detect_leaks=0 to also report memory leaks
-      ASAN_OPTIONS: detect_leaks=0
+      ASAN_OPTIONS: detect_leaks=0:detect_stack_use_after_return=0
 
     steps:
       # Step 1: Checkout repository
