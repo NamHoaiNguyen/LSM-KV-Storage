@@ -456,6 +456,9 @@ void DBImpl::FlushMemTableJob() {
         // and is_flush_job_scheduled_ would stay true: nothing would ever be
         // flushed again, and nobody would notice. It is handled as a flush
         // that failed.
+        // If it was thrown after MANIFEST was written, the next try writes
+        // the same data to new SSTs (with bigger ids) and to MANIFEST again.
+        // Data is duplicated until compaction, results of reading are right.
       }
       if (is_flushed) {
         break;
@@ -524,8 +527,15 @@ bool DBImpl::FlushMemTables(uint64_t version) {
   // it enqueues are only helpers: each of them takes memtables that nobody
   // works on yet, if there is any left when it starts. This job only waits
   // for memtables that a helper is really working on.
-  for (size_t i = 1; i < memtables.size(); i++) {
-    thread_pool_->Enqueue(&DBImpl::CreateSSTsOfFlush, this, task);
+  // NOTE: Nothing is allowed to throw between enqueueing the first helper and
+  // the end of the wait below. Otherwise version_edit would be destroyed
+  // while a helper is still adding a SST to it.
+  try {
+    for (size_t i = 1; i < memtables.size(); i++) {
+      thread_pool_->Enqueue(&DBImpl::CreateSSTsOfFlush, this, task);
+    }
+  } catch (...) {
+    // Helpers are only a help, this job is able to do everything alone
   }
   CreateSSTsOfFlush(task);
   {
@@ -586,6 +596,8 @@ bool DBImpl::FlushMemTables(uint64_t version) {
   // mutex_. They are destroyed after mutex_ is released, because freeing a
   // memtable takes time and nobody is able to read or write meanwhile.
   std::vector<std::unique_ptr<BaseMemTable>> flushed_memtables;
+  // Moving memtables below must not throw in the middle
+  flushed_memtables.reserve(memtables.size());
   {
     std::scoped_lock rwlock(mutex_);
     auto first_flushed = std::stable_partition(
