@@ -73,9 +73,13 @@ private:
   // "key", or nullptr if there is no such node. It is the same meaning as
   // std::lower_bound, so the node that is returned is NOT a node whose key is
   // less than "key": callers MUST NOT move forward once more.
+  // A key that is written many times has many nodes, and a new node is always
+  // put BEFORE older nodes of the same key. So the node that is returned is
+  // also the NEWEST one of its key.
   // Also, if "updates" is given (PUT or DELETE), the last node whose key is
-  // less than "key" at each level is put into "updates" (head node if there
-  // is no such node at that level).
+  // less than "key" is put into "updates" for each level that is in use
+  // (levels below current_level_), or head node if there is no such node at
+  // that level. Levels above are not touched.
   std::shared_ptr<SkipListNode> FindLowerBoundNode(
       std::string_view key,
       std::vector<std::shared_ptr<SkipListNode>> *updates = nullptr) const;
