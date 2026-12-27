@@ -65,10 +65,13 @@ DBImpl::DBImpl(bool is_testing)
           std::make_unique<kvs::ThreadPool>(config_->GetTotalBlocksCache())),
       version_manager_(
           std::make_unique<VersionManager>(this, thread_pool_.get())) {
+  // Block cache is divided into GetTotalBlocksCache() shards, each of them is
+  // able to keep GetTotalBlocksEachCache() blocks
   for (int i = 0; i < config_->GetTotalBlocksCache(); i++) {
     block_reader_cache_.emplace_back(
         std::make_unique<sstable::BlockReaderCache>(
-            config_->GetTotalBlocksCache(), block_cache_thread_pool_.get()));
+            config_->GetTotalBlocksEachCache(),
+            block_cache_thread_pool_.get()));
   }
 
   thread_pool_->Enqueue(&DBImpl::CleanupTrashFiles, this);
