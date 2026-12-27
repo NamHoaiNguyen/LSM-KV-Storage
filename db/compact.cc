@@ -17,6 +17,7 @@
 
 // libC++
 #include <cassert>
+#include <string>
 
 namespace kvs {
 
@@ -247,7 +248,11 @@ bool Compact::DoCompactJob() {
     return false;
   }
 
-  std::string_view last_current_key = std::string_view{};
+  // NOTE: This MUST own its data. Keys returned by the iterator are views into
+  // a block buffer, and that buffer can be freed as soon as the iterator moves
+  // to the next block. Keeping a std::string_view across iterator->Next()
+  // would leave it dangling.
+  std::string last_current_key;
   TxnId last_txn_id = INVALID_TXN_ID;
   db::ValueType last_type = db::ValueType::NOT_FOUND;
 
