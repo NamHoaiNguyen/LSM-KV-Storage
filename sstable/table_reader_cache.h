@@ -6,7 +6,9 @@
 #include "sstable/block_index.h"
 
 // libC++
+#include <atomic>
 #include <condition_variable>
+#include <future>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -35,6 +37,7 @@ public:
   TableReaderCache(const db::DBImpl *db,
                    const kvs::ThreadPool *const thread_pool);
 
+  // Call Shutdown()
   ~TableReaderCache();
 
   // No copy allowed
@@ -58,6 +61,11 @@ public:
   std::shared_ptr<LRUTableItem> GetLRUTableItem(SSTId table_id) const;
 
   void AddVictim(SSTId table_id) const;
+
+  // Stop background thread and wait until it has really finished. After this
+  // method returns, no thread of thread pool touches this object anymore.
+  // It is safe to call this method many times, but NOT concurrently.
+  void Shutdown();
 
 private:
   // NOT THREAD-SAFE
@@ -95,6 +103,9 @@ private:
   const db::DBImpl *const db_;
 
   const ThreadPool *const thread_pool_;
+
+  // Become ready when background thread (ExecuteBgThread) has finished
+  std::future<void> bg_thread_done_;
 };
 
 } // namespace sstable
