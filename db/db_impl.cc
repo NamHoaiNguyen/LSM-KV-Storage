@@ -360,8 +360,7 @@ void DBImpl::Put_(std::string_view key, std::string_view value, TxnId txn_id,
 
     if (num_flush_memtables >= config_->GetMaxImmuMemTablesInMem()) {
       // Flush thread to flush memtable to disk
-      thread_pool_->Enqueue(&DBImpl::FlushMemTableJob, this,
-                            memtable_version_.load());
+      ScheduleFlush(memtable_version_.load());
       memtable_version_.fetch_add(1);
     }
 
@@ -376,24 +375,96 @@ void DBImpl::ForceFlushMemTable() {
   if (memtable_->GetMemTableSize() != 0) {
     immutable_memtables_.push_back(std::move(memtable_));
   }
-  thread_pool_->Enqueue(&DBImpl::FlushMemTableJob, this,
-                        memtable_version_.load());
+  ScheduleFlush(memtable_version_.load());
   memtable_version_.fetch_add(1);
 
   // Create new memtable
   memtable_ = std::make_unique<MemTable>(memtable_version_.load());
 }
 
-void DBImpl::FlushMemTableJob(uint64_t version) {
+// Work that is shared by the flush job and its helpers: creating 1 SST for
+// each memtable of a flush
+struct DBImpl::FlushTask {
+  // Memtables to flush, oldest first. They are owned by DBImpl and stay alive
+  // until the flush job has finished.
+  std::vector<const BaseMemTable *> memtables;
+
+  // Id of the SST of each memtable. Ids are in ascending order, so a newer
+  // memtable gets a bigger id.
+  std::vector<uint64_t> sst_ids;
+
+  // Owned by the flush job
+  VersionEdit *version_edit{nullptr};
+
+  // Index of the next memtable that nobody works on yet
+  std::atomic<size_t> next{0};
+
+  // Protect version_edit and num_done
+  std::mutex mutex;
+
+  std::condition_variable cv;
+
+  // Number of memtables that are done (SST was created or failed)
+  size_t num_done{0};
+};
+
+void DBImpl::ScheduleFlush(uint64_t version) {
+  std::scoped_lock lock(flush_mutex_);
+  flush_versions_.push_back(version);
+  if (!is_flush_job_scheduled_) {
+    is_flush_job_scheduled_ = true;
+    thread_pool_->Enqueue(&DBImpl::FlushMemTableJob, this);
+  }
+}
+
+void DBImpl::FlushMemTableJob() {
+  // NOTE: Only 1 flush job exists at a time, and it flushes versions one after
+  // another, oldest first. A version MUST NOT be flushed before all versions
+  // that are older, because reading relies on that order:
+  // - Get() looks at memtables before SSTs. If memtables of a newer version
+  // were removed while memtables of an older one were still in memory, Get()
+  // would return an old value of a key whose newest value is in a SST.
+  // - SSTs of level 0 are searched from the biggest id to the smallest one, so
+  // SSTs of an older version must get their ids first.
+  while (true) {
+    uint64_t version = 0;
+    {
+      std::scoped_lock lock(flush_mutex_);
+      if (flush_versions_.empty()) {
+        is_flush_job_scheduled_ = false;
+        return;
+      }
+      version = flush_versions_.front();
+    }
+
+    // Versions that are newer have to wait until this one is flushed
+    while (!FlushMemTables(version)) {
+      if (shutdown_) {
+        // DB is closing. Give up instead of retrying forever, otherwise DB
+        // would never be able to close. Versions that are still waiting
+        // aren't flushed either, to keep the order.
+        return;
+      }
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    {
+      std::scoped_lock lock(flush_mutex_);
+      flush_versions_.pop_front();
+    }
+  }
+}
+
+bool DBImpl::FlushMemTables(uint64_t version) {
   // Find memtables that need to be flushed.
-  // NOTE: Jobs that create SSTs MUST get pointers to memtables, NOT references
-  // to elements of immutable_memtables_. Those jobs run without holding
-  // mutex_. Meanwhile immutable_memtables_ can be changed: a writer appends a
-  // new immutable memtable (buffer of vector is reallocated) or another flush
-  // erases its memtables (elements are shifted). A reference to an element
-  // would then point to freed memory or to another memtable.
-  // Memtables themselves stay alive: memtables of a version are only erased by
-  // the flush job of that version, which is this job.
+  // NOTE: Pointers to memtables are used, NOT references to elements of
+  // immutable_memtables_. SSTs are created without holding mutex_. Meanwhile
+  // immutable_memtables_ can be changed: a writer appends a new immutable
+  // memtable and buffer of vector is reallocated. A reference to an element
+  // would then point to freed memory.
+  // Memtables themselves stay alive: they are only erased by the flush job,
+  // which is the caller of this method.
   std::vector<const BaseMemTable *> memtables;
   {
     std::scoped_lock rwlock(mutex_);
@@ -408,41 +479,49 @@ void DBImpl::FlushMemTableJob(uint64_t version) {
     // Nothing to flush (flush was forced while memtable was empty). Don't
     // write an empty record to MANIFEST and don't create a version that is
     // the same as the latest one.
-    return;
+    return true;
   }
 
   // Create new SSTs.
-  // NOTE: SSTs are created by THIS thread, one after another. They MUST NOT be
-  // created by other jobs of thread_pool_ while this job waits for them: this
-  // job occupies a thread of the pool, and jobs it would wait for are at the
-  // end of the queue of the same pool, behind flush jobs of other versions.
-  // When writing is faster than flushing, each thread of the pool would end up
-  // executing a flush job that waits for jobs nobody can execute anymore, and
-  // nothing would ever be flushed again. Flush jobs of different versions
-  // still run at the same time, each of them on its own thread.
+  // NOTE: Ids of SSTs are taken here, in the order of memtables (oldest
+  // first), NOT when each SST is created: SSTs are created at the same time,
+  // and SSTs of level 0 are searched from the biggest id to the smallest one.
   auto version_edit = std::make_unique<VersionEdit>(config_->GetSSTNumLvels());
-  for (const BaseMemTable *memtable : memtables) {
-    CreateNewSST(memtable, version_edit.get());
+  auto task = std::make_shared<FlushTask>();
+  task->memtables = memtables;
+  task->version_edit = version_edit.get();
+  for (size_t i = 0; i < memtables.size(); i++) {
+    task->sst_ids.push_back(GetNextSSTId());
+  }
+
+  // NOTE: This job MUST NOT just hand its work to other jobs of thread_pool_
+  // and wait for them: it occupies a thread of the pool, and those jobs are at
+  // the end of the queue of the same pool. If no thread is free to execute
+  // them, this job waits forever. So this job does the work itself, and jobs
+  // it enqueues are only helpers: each of them takes memtables that nobody
+  // works on yet, if there is any left when it starts. This job only waits
+  // for memtables that a helper is really working on.
+  for (size_t i = 1; i < memtables.size(); i++) {
+    thread_pool_->Enqueue(&DBImpl::CreateSSTsOfFlush, this, task);
+  }
+  CreateSSTsOfFlush(task);
+  {
+    std::unique_lock lock(task->mutex);
+    task->cv.wait(lock, [&task]() {
+      return task->num_done == task->memtables.size();
+    });
   }
 
   // Each memtable must have its SST (all of them are at level 0)
   if (version_edit->GetImmutableNewFiles()[0].size() != memtables.size()) {
     // At least 1 SST couldn't be created. Memtables MUST stay in memory and
     // new version MUST NOT be created. SSTs of this try aren't in MANIFEST and
-    // no version refers to them, remove them and try again from the start.
+    // no version refers to them, remove them. Caller tries again from the
+    // start.
     for (const auto &sst : version_edit->GetImmutableNewFiles()[0]) {
       WakeupBgThreadToCleanupFiles(sst->filename);
     }
-
-    if (shutdown_) {
-      // DB is closing. Give up instead of retrying forever, otherwise DB
-      // would never be able to close.
-      return;
-    }
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    thread_pool_->Enqueue(&DBImpl::FlushMemTableJob, this, version);
-    return;
+    return false;
   }
 
   version_edit->SetNextTableId(GetNextSSTId());
@@ -455,16 +534,24 @@ void DBImpl::FlushMemTableJob(uint64_t version) {
   // fails). If it did, MANIFEST refers to these SSTs and DB needs them when
   // it is opened next time. Having the same record twice in MANIFEST is
   // harmless, Recover() ignores a table id that it already knows.
+  // That only holds because the record is never written again after its
+  // version was applied: until then no compaction can choose these SSTs, so
+  // no record that deletes them can be between two copies of this record.
   // Until MANIFEST is written, memtables stay in memory and new version isn't
   // created.
+  // Time between 2 tries grows (up to a limit), otherwise MANIFEST would get
+  // a copy of the record each 100ms for as long as fsync fails.
+  auto retry_delay = std::chrono::milliseconds(100);
+  const auto max_retry_delay = std::chrono::milliseconds(1600);
   while (!AddChangesToManifest(version_edit.get())) {
     if (shutdown_) {
       // DB is closing. Give up instead of retrying forever, otherwise DB
       // would never be able to close. SSTs are left on disk (see above).
-      return;
+      return false;
     }
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::this_thread::sleep_for(retry_delay);
+    retry_delay = std::min(retry_delay * 2, max_retry_delay);
   }
 
   // Not until this point that latest version is visible
@@ -488,13 +575,42 @@ void DBImpl::FlushMemTableJob(uint64_t version) {
   flushed_memtables.clear();
 
   MaybeScheduleCompaction();
+
+  return true;
 }
 
-void DBImpl::CreateNewSST(const BaseMemTable *immutable_memtable,
-                          VersionEdit *version_edit) {
-  assert(immutable_memtable && version_edit);
+void DBImpl::CreateSSTsOfFlush(std::shared_ptr<FlushTask> task) {
+  assert(task);
 
-  uint64_t sst_id = GetNextSSTId();
+  while (true) {
+    const size_t index = task->next.fetch_add(1);
+    if (index >= task->memtables.size()) {
+      // Nothing left to do. A helper that starts after the flush job has
+      // finished ends here too, without touching memtables or version_edit,
+      // which may not exist anymore.
+      return;
+    }
+
+    try {
+      CreateNewSST(task.get(), index);
+    } catch (...) {
+      // SST of this memtable is missing, flush job sees it
+    }
+
+    // NOTE: It MUST be counted no matter how creating SST ended, the flush job
+    // waits for it
+    {
+      std::scoped_lock lock(task->mutex);
+      task->num_done++;
+    }
+    task->cv.notify_all();
+  }
+}
+
+void DBImpl::CreateNewSST(FlushTask *task, size_t index) {
+  assert(task && index < task->memtables.size());
+
+  const uint64_t sst_id = task->sst_ids[index];
   const std::string filename = db_path_ + std::to_string(sst_id) + ".sst";
 
   bool is_sst_created = false;
@@ -502,7 +618,8 @@ void DBImpl::CreateNewSST(const BaseMemTable *immutable_memtable,
     sstable::TableBuilder new_sst(std::string(filename), config_.get());
 
     if (new_sst.Open()) {
-      auto iterator = std::make_unique<MemTableIterator>(immutable_memtable);
+      auto iterator =
+          std::make_unique<MemTableIterator>(task->memtables[index]);
       // Iterate through all key/value pairs to add them to sst
       for (iterator->SeekToFirst(); iterator->IsValid(); iterator->Next()) {
         new_sst.AddEntry(iterator->GetKey(), iterator->GetValue(),
@@ -513,10 +630,13 @@ void DBImpl::CreateNewSST(const BaseMemTable *immutable_memtable,
       // to disk
       new_sst.Finish();
 
-      // version_edit is only used by the flush job that calls this method
-      version_edit->AddNewFiles(sst_id, 0 /*level*/, new_sst.GetFileSize(),
-                                new_sst.GetSmallestKey(),
-                                new_sst.GetLargestKey(), std::string(filename));
+      {
+        std::scoped_lock lock(task->mutex);
+        task->version_edit->AddNewFiles(
+            sst_id, 0 /*level*/, new_sst.GetFileSize(),
+            new_sst.GetSmallestKey(), new_sst.GetLargestKey(),
+            std::string(filename));
+      }
       is_sst_created = true;
     }
   } catch (...) {
