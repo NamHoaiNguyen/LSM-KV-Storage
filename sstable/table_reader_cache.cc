@@ -59,8 +59,13 @@ std::shared_ptr<LRUTableItem> TableReaderCache::AddNewTableReaderThenGet(
     SSTId table_id, std::shared_ptr<LRUTableItem> lru_table_item,
     bool add_then_get) const {
   std::scoped_lock rwlock(mutex_);
-  if (table_readers_cache_.size() >= capacity_) {
-    Evict();
+  // Make room for the new table. Tables in use can't be evicted, so the cache
+  // can get over its capacity. That is why more than 1 table may have to
+  // leave.
+  while (table_readers_cache_.size() >= capacity_) {
+    if (!Evict()) {
+      break;
+    }
   }
 
   bool success =
@@ -83,14 +88,9 @@ std::shared_ptr<LRUTableItem> TableReaderCache::AddNewTableReaderThenGet(
 }
 
 // NOT THREAD-SAFE
-void TableReaderCache::Evict() const {
-  if (free_list_.empty() || table_readers_cache_.empty()) {
-    return;
-  }
-
-  SSTId table_id = free_list_.front();
+bool TableReaderCache::Evict() const {
   while (!free_list_.empty() && !table_readers_cache_.empty()) {
-    table_id = free_list_.front();
+    SSTId table_id = free_list_.front();
     auto iterator = table_readers_cache_.find(table_id);
     free_list_.pop_front();
     // If this table is still in use, it is added again when it is released
@@ -98,9 +98,14 @@ void TableReaderCache::Evict() const {
 
     if (iterator != table_readers_cache_.end() &&
         iterator->second->ref_count_.load() < 1) {
-      table_readers_cache_.erase(table_id);
+      // Only this table leaves. Other tables that nobody uses stay in cache
+      // (and in free_list_) until room is needed again.
+      table_readers_cache_.erase(iterator);
+      return true;
     }
   }
+
+  return false;
 }
 
 void TableReaderCache::AddVictim(SSTId table_id) const {

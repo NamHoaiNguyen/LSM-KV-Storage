@@ -19,6 +19,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -86,6 +87,18 @@ bool IsInCache(const sstable::TableReaderCache &cache, SSTId table_id) {
   return true;
 }
 
+// Number of tables that are in cache, among tables first_id..last_id
+SSTId CountTablesInCache(const sstable::TableReaderCache &cache,
+                         SSTId first_id, SSTId last_id) {
+  SSTId count = 0;
+  for (SSTId table_id = first_id; table_id <= last_id; table_id++) {
+    if (IsInCache(cache, table_id)) {
+      count++;
+    }
+  }
+  return count;
+}
+
 } // namespace
 
 // Regression test: id of a table was appended to free list EACH time the table
@@ -129,7 +142,7 @@ TEST(TableCacheFreeListTest, TableInUseIsNotEvictedUntilItIsReleased) {
   sstable::TableReaderCache cache(db.get(), &thread_pool);
 
   const SSTId capacity = db->GetConfig()->GetTotalTablesCache();
-  ASSERT_GE(capacity, 3);
+  ASSERT_GE(capacity, 4);
 
   // Cache is full
   for (SSTId table_id = 1; table_id <= capacity; table_id++) {
@@ -137,43 +150,113 @@ TEST(TableCacheFreeListTest, TableInUseIsNotEvictedUntilItIsReleased) {
   }
   EXPECT_EQ(cache.GetFreeListSize(), capacity);
 
-  // Table 1 has an entry in free list since it was added. Now it is in use
-  // again.
+  // Table 1 has the oldest entry of free list (since it was added). Now it
+  // is in use again.
   std::shared_ptr<sstable::LRUTableItem> table_in_use =
       cache.GetLRUTableItem(1 /*table_id*/);
   ASSERT_TRUE(table_in_use);
 
-  // Adding a table into a full cache evicts tables that nobody uses
+  // Adding a table into a full cache evicts the oldest table that nobody
+  // uses: table 2
   SSTId next_table_id = capacity + 1;
   AddTable(cache, next_table_id++);
   EXPECT_TRUE(IsInCache(cache, 1 /*table_id*/));
   EXPECT_FALSE(IsInCache(cache, 2 /*table_id*/));
-  EXPECT_FALSE(IsInCache(cache, capacity));
-  // Only the table that has just been added. Entry of table 1 was removed
-  // because that table was in use.
-  EXPECT_EQ(cache.GetFreeListSize(), 1);
+  // Entries of table 1 (in use) and table 2 (evicted) were removed, entry of
+  // the new table was added
+  EXPECT_EQ(cache.GetFreeListSize(), capacity - 1);
 
   // Table 1 is released, so it must be in free list again
   table_in_use->Unref();
   table_in_use.reset();
-  EXPECT_EQ(cache.GetFreeListSize(), 2);
+  EXPECT_EQ(cache.GetFreeListSize(), capacity);
 
   // Releasing it many more times doesn't add more entries
   for (int i = 0; i < 100; i++) {
     UseTable(cache, 1 /*table_id*/);
   }
-  EXPECT_EQ(cache.GetFreeListSize(), 2);
+  EXPECT_EQ(cache.GetFreeListSize(), capacity);
 
-  // Fill the cache again (it has 2 tables), then add one more table
-  for (SSTId i = 0; i < capacity - 2; i++) {
+  // Entry of table 1 is the newest one now. So table 1 is evicted after all
+  // other tables that were in cache when it was released
+  for (SSTId i = 0; i < capacity - 1; i++) {
     AddTable(cache, next_table_id++);
   }
   EXPECT_TRUE(IsInCache(cache, 1 /*table_id*/));
-  EXPECT_EQ(cache.GetFreeListSize(), capacity);
 
   AddTable(cache, next_table_id++);
   EXPECT_FALSE(IsInCache(cache, 1 /*table_id*/));
-  EXPECT_EQ(cache.GetFreeListSize(), 1);
+  EXPECT_EQ(cache.GetFreeListSize(), capacity);
+}
+
+// Regression test: when cache was full, eviction removed ALL tables that
+// nobody used instead of the only one that had to leave. So the cache was
+// almost empty after each eviction, and those tables had to be opened again.
+TEST(TableCacheFreeListTest, EvictionRemovesOnlyOneTable) {
+  auto db = std::make_unique<db::DBImpl>(true /*is_testing*/);
+  ThreadPool thread_pool(1);
+  sstable::TableReaderCache cache(db.get(), &thread_pool);
+
+  const SSTId capacity = db->GetConfig()->GetTotalTablesCache();
+  ASSERT_GE(capacity, 4);
+
+  // Cache is full and nobody uses its tables
+  for (SSTId table_id = 1; table_id <= capacity; table_id++) {
+    AddTable(cache, table_id);
+  }
+  EXPECT_EQ(CountTablesInCache(cache, 1, capacity), capacity);
+
+  // Only the oldest table leaves
+  AddTable(cache, capacity + 1);
+  EXPECT_FALSE(IsInCache(cache, 1 /*table_id*/));
+  EXPECT_EQ(CountTablesInCache(cache, 1, capacity + 1), capacity);
+  EXPECT_EQ(cache.GetFreeListSize(), capacity);
+
+  // Then the next one
+  AddTable(cache, capacity + 2);
+  EXPECT_FALSE(IsInCache(cache, 2 /*table_id*/));
+  EXPECT_TRUE(IsInCache(cache, 3 /*table_id*/));
+  EXPECT_EQ(CountTablesInCache(cache, 1, capacity + 2), capacity);
+  EXPECT_EQ(cache.GetFreeListSize(), capacity);
+}
+
+// Tables in use can't be evicted, so the cache can get over its capacity.
+// It must go back to its capacity when those tables are released.
+TEST(TableCacheFreeListTest, CacheOverCapacityShrinksBackToCapacity) {
+  auto db = std::make_unique<db::DBImpl>(true /*is_testing*/);
+  ThreadPool thread_pool(1);
+  sstable::TableReaderCache cache(db.get(), &thread_pool);
+
+  const SSTId capacity = db->GetConfig()->GetTotalTablesCache();
+  const SSTId num_extra_tables = 5;
+
+  // Cache is full and all of its tables are in use, like tables of a
+  // compaction
+  std::vector<std::shared_ptr<sstable::LRUTableItem>> tables_in_use;
+  for (SSTId table_id = 1; table_id <= capacity + num_extra_tables;
+       table_id++) {
+    tables_in_use.push_back(cache.AddNewTableReaderThenGet(
+        table_id,
+        std::make_shared<sstable::LRUTableItem>(
+            table_id, nullptr /*table_reader*/, &cache),
+        true /*add_then_get*/));
+    ASSERT_TRUE(tables_in_use.back());
+  }
+  EXPECT_EQ(CountTablesInCache(cache, 1, capacity + num_extra_tables),
+            capacity + num_extra_tables);
+  EXPECT_EQ(cache.GetFreeListSize(), 0);
+
+  for (const auto &table : tables_in_use) {
+    table->Unref();
+  }
+  tables_in_use.clear();
+  EXPECT_EQ(cache.GetFreeListSize(), capacity + num_extra_tables);
+
+  // Enough tables leave to have room for the new one
+  AddTable(cache, capacity + num_extra_tables + 1);
+  EXPECT_EQ(CountTablesInCache(cache, 1, capacity + num_extra_tables + 1),
+            capacity);
+  EXPECT_EQ(cache.GetFreeListSize(), capacity);
 }
 
 // Same as the first test, but with a real DB: all reads are served by 1 SST

@@ -73,7 +73,9 @@ public:
 
 private:
   // NOT THREAD-SAFE
-  void Evict() const;
+  // Remove a table that nobody uses from cache. Return false if there is no
+  // such table.
+  bool Evict() const;
 
   // NOT THREAD-SAFE
   // Add table into free_list_, if it hasn't been there yet
