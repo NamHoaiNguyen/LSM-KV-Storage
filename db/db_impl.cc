@@ -410,11 +410,15 @@ struct DBImpl::FlushTask {
 
 void DBImpl::ScheduleFlush(uint64_t version) {
   std::scoped_lock lock(flush_mutex_);
-  flush_versions_.push_back(version);
   if (!is_flush_job_scheduled_) {
-    is_flush_job_scheduled_ = true;
+    // NOTE: Enqueue() throws if thread pool has been shut down. State is only
+    // changed after it succeeded, otherwise it would say that a flush job
+    // exists while there is none. The new job can't see that state too early:
+    // it needs flush_mutex_ first.
     thread_pool_->Enqueue(&DBImpl::FlushMemTableJob, this);
+    is_flush_job_scheduled_ = true;
   }
+  flush_versions_.push_back(version);
 }
 
 void DBImpl::FlushMemTableJob() {
@@ -437,8 +441,26 @@ void DBImpl::FlushMemTableJob() {
       version = flush_versions_.front();
     }
 
-    // Versions that are newer have to wait until this one is flushed
-    while (!FlushMemTables(version)) {
+    // Versions that are newer have to wait until this one is flushed.
+    // Time between 2 tries grows (up to a limit): each try that fails writes
+    // SSTs and removes them again, which is a lot of work for a disk that is
+    // probably full.
+    auto retry_delay = std::chrono::milliseconds(100);
+    const auto max_retry_delay = std::chrono::milliseconds(1600);
+    while (true) {
+      bool is_flushed = false;
+      try {
+        is_flushed = FlushMemTables(version);
+      } catch (...) {
+        // NOTE: An exception MUST NOT end this job. It is the only flush job,
+        // and is_flush_job_scheduled_ would stay true: nothing would ever be
+        // flushed again, and nobody would notice. It is handled as a flush
+        // that failed.
+      }
+      if (is_flushed) {
+        break;
+      }
+
       if (shutdown_) {
         // DB is closing. Give up instead of retrying forever, otherwise DB
         // would never be able to close. Versions that are still waiting
@@ -446,7 +468,8 @@ void DBImpl::FlushMemTableJob() {
         return;
       }
 
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      std::this_thread::sleep_for(retry_delay);
+      retry_delay = std::min(retry_delay * 2, max_retry_delay);
     }
 
     {
