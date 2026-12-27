@@ -117,8 +117,11 @@ private:
   // Flush all immutable memtables of a version to SSTs
   void FlushMemTableJob(uint64_t version);
 
+  // Write an immutable memtable to a new SST and add that SST to
+  // version_edit. If SST can't be created, nothing is added.
+  // It is executed by the thread of the flush job (see FlushMemTableJob).
   void CreateNewSST(const BaseMemTable *immutable_memtable,
-                    VersionEdit *version_edit, std::latch &work_done);
+                    VersionEdit *version_edit);
 
   // void AddChangesToManifest(const VersionEdit *version_edit);
 

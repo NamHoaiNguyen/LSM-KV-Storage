@@ -633,17 +633,19 @@ TEST(KnownBugsTest, CloseRemovesFilesOfFlushThatFailed) {
   fs::remove_all(DbDirectory(db_name));
 }
 
-// BUG: FlushMemTableJob occupies a thread of the thread pool while it waits
-// for its CreateNewSST jobs, which are executed by threads of the SAME pool
-// (1 FIFO queue, fixed number of threads). When writing is much faster than
-// flushing, flush jobs pile up in the queue in front of CreateNewSST jobs. As
-// soon as every thread executes a flush job, nobody is left to execute
-// CreateNewSST jobs: all flushes wait forever, and so does destructor of DB.
-// Nothing prevents that, because writers are never slowed down (see
-// DISABLED_WritesAreSlowedDownWhenFlushIsBehind).
+// FIXED BUG (regression test): FlushMemTableJob occupied a thread of the
+// thread pool while it waited for its CreateNewSST jobs, which were executed
+// by threads of the SAME pool (1 FIFO queue, fixed number of threads). When
+// writing was much faster than flushing, flush jobs piled up in the queue in
+// front of CreateNewSST jobs. As soon as every thread executed a flush job,
+// nobody was left to execute CreateNewSST jobs: all flushes waited forever,
+// and so did destructor of DB.
+// Now a flush job creates its SSTs itself.
 //
-// NOTE: this test depends on timing. A run that passes proves nothing.
-TEST(KnownBugsTest, DISABLED_FlushJobsDontBlockAllBackgroundThreads) {
+// NOTE: writers are still never slowed down (see
+// DISABLED_WritesAreSlowedDownWhenFlushIsBehind), so this test keeps up to
+// (number of threads + 8) x 4 memtables in memory.
+TEST(KnownBugsTest, FlushJobsDontBlockAllBackgroundThreads) {
   const std::string db_name = "test_known_bugs_flush_threads";
   fs::remove_all(DbDirectory(db_name));
 

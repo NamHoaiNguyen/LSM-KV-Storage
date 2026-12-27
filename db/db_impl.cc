@@ -412,18 +412,18 @@ void DBImpl::FlushMemTableJob(uint64_t version) {
   }
 
   // Create new SSTs.
-  // NOTE: Number of memtables that this job really found is used, NOT a number
-  // that was counted by the caller. Otherwise this job could wait for jobs
-  // that don't exist.
-  std::latch all_done(memtables.size());
+  // NOTE: SSTs are created by THIS thread, one after another. They MUST NOT be
+  // created by other jobs of thread_pool_ while this job waits for them: this
+  // job occupies a thread of the pool, and jobs it would wait for are at the
+  // end of the queue of the same pool, behind flush jobs of other versions.
+  // When writing is faster than flushing, each thread of the pool would end up
+  // executing a flush job that waits for jobs nobody can execute anymore, and
+  // nothing would ever be flushed again. Flush jobs of different versions
+  // still run at the same time, each of them on its own thread.
   auto version_edit = std::make_unique<VersionEdit>(config_->GetSSTNumLvels());
   for (const BaseMemTable *memtable : memtables) {
-    thread_pool_->Enqueue(&DBImpl::CreateNewSST, this, memtable,
-                          version_edit.get(), std::ref(all_done));
+    CreateNewSST(memtable, version_edit.get());
   }
-
-  // Wait until all workers have finished
-  all_done.wait();
 
   // Each memtable must have its SST (all of them are at level 0)
   if (version_edit->GetImmutableNewFiles()[0].size() != memtables.size()) {
@@ -491,16 +491,8 @@ void DBImpl::FlushMemTableJob(uint64_t version) {
 }
 
 void DBImpl::CreateNewSST(const BaseMemTable *immutable_memtable,
-                          VersionEdit *version_edit, std::latch &work_done) {
+                          VersionEdit *version_edit) {
   assert(immutable_memtable && version_edit);
-
-  // NOTE: work_done MUST be counted down no matter how this job ends (success,
-  // failure, exception). FlushMemTableJob waits for it and would wait forever
-  // otherwise.
-  struct CountDownOnExit {
-    std::latch &latch;
-    ~CountDownOnExit() { latch.count_down(); }
-  } count_down_on_exit{work_done};
 
   uint64_t sst_id = GetNextSSTId();
   const std::string filename = db_path_ + std::to_string(sst_id) + ".sst";
@@ -521,13 +513,10 @@ void DBImpl::CreateNewSST(const BaseMemTable *immutable_memtable,
       // to disk
       new_sst.Finish();
 
-      {
-        std::scoped_lock lock(mutex_);
-        version_edit->AddNewFiles(sst_id, 0 /*level*/, new_sst.GetFileSize(),
-                                  new_sst.GetSmallestKey(),
-                                  new_sst.GetLargestKey(),
-                                  std::string(filename));
-      }
+      // version_edit is only used by the flush job that calls this method
+      version_edit->AddNewFiles(sst_id, 0 /*level*/, new_sst.GetFileSize(),
+                                new_sst.GetSmallestKey(),
+                                new_sst.GetLargestKey(), std::string(filename));
       is_sst_created = true;
     }
   } catch (...) {
@@ -539,8 +528,6 @@ void DBImpl::CreateNewSST(const BaseMemTable *immutable_memtable,
     // File is closed at this point (TableBuilder is destroyed)
     WakeupBgThreadToCleanupFiles(filename);
   }
-
-  // count_down_on_exit signals that this worker is done
 }
 
 bool DBImpl::AddChangesToManifest(const VersionEdit *version_edit) {
