@@ -38,7 +38,9 @@
 //
 // NOTE: tests that make writing MANIFEST fail limit the size of every file
 // that this process writes (RLIMIT_FSIZE). Don't redirect output of this
-// binary to a file when running them, use a pipe instead.
+// binary to a file when running them, use a pipe instead. A core dump is a
+// file too: when one of those tests aborts, attach a debugger instead of
+// reading its core dump.
 
 namespace fs = std::filesystem;
 
@@ -62,7 +64,10 @@ std::string ManifestPath(const std::string &db_name) {
 
 std::unique_ptr<db::DBImpl> OpenDb(const std::string &db_name) {
   auto db = std::make_unique<db::DBImpl>(true /*is_testing*/);
-  EXPECT_TRUE(db->LoadDB(db_name));
+  if (!db->LoadDB(db_name)) {
+    ADD_FAILURE() << "Can't open DB " << db_name;
+    return nullptr;
+  }
   return db;
 }
 
@@ -116,7 +121,9 @@ void PadManifest(const std::string &db_name) {
   ASSERT_TRUE(manifest.good());
 }
 
-// Total size of all SST files of a DB
+// Total size of all SST files of a DB.
+// NOTE: while a compaction is running, its input files and its output files
+// are both counted.
 uint64_t SizeOfSstFiles(const std::string &db_name) {
   uint64_t total_size = 0;
   std::error_code error;
@@ -134,6 +141,18 @@ uint64_t SizeOfSstFiles(const std::string &db_name) {
     }
   }
   return total_size;
+}
+
+std::vector<fs::path> ListSstFiles(const std::string &db_name) {
+  std::vector<fs::path> files;
+  std::error_code error;
+  for (const auto &entry :
+       fs::directory_iterator(DbDirectory(db_name), error)) {
+    if (entry.path().extension() == ".sst") {
+      files.push_back(entry.path());
+    }
+  }
+  return files;
 }
 
 // As long as an object of this class is alive, each write of this process
@@ -226,12 +245,14 @@ TEST(KnownBugsTest, DISABLED_CloseKeepsDataOfMemTable) {
 
   {
     std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+    ASSERT_NE(db, nullptr);
     db->Put("key", "value");
     ExpectPut(db->Get("key"), "value", "before closing");
   }
 
   {
     std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+    ASSERT_NE(db, nullptr);
     ExpectPut(db->Get("key"), "value", "after reopening");
   }
 
@@ -246,8 +267,10 @@ TEST(KnownBugsTest, DISABLED_CloseKeepsDeleteOfMemTable) {
 
   {
     std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+    ASSERT_NE(db, nullptr);
     db->Put("key", "value");
-    FlushAndWait(db.get(), db_name, 1 /*expected_records*/);
+    ASSERT_NO_FATAL_FAILURE(
+        FlushAndWait(db.get(), db_name, 1 /*expected_records*/));
 
     db->Delete("key");
     EXPECT_NE(db->Get("key").type, db::ValueType::PUT) << "before closing";
@@ -255,6 +278,7 @@ TEST(KnownBugsTest, DISABLED_CloseKeepsDeleteOfMemTable) {
 
   {
     std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+    ASSERT_NE(db, nullptr);
     EXPECT_NE(db->Get("key").type, db::ValueType::PUT) << "after reopening";
   }
 
@@ -274,8 +298,12 @@ TEST(KnownBugsTest, DISABLED_CloseKeepsDeleteOfMemTable) {
 //
 // Only 1 thread is needed: it just writes, nothing else.
 //
-// NOTE: this test depends on timing, it doesn't crash each time. Run it with
-// --gtest_repeat=20 to see the crash.
+// NOTE: this test depends on timing, it doesn't crash each time (19 of 20 runs
+// when it was written). A run that passes doesn't prove that the bug is gone,
+// run it with --gtest_repeat=20.
+// NOTE: reads of this test run while flush and compaction are running, so
+// they can also hit the race on ref count of Version (DBImpl::Get), which is
+// another bug.
 TEST(KnownBugsTest, DISABLED_FlushSurvivesWritesThatAddImmutableMemTables) {
   const std::string db_name = "test_known_bugs_flush_reference";
   fs::remove_all(DbDirectory(db_name));
@@ -294,12 +322,26 @@ TEST(KnownBugsTest, DISABLED_FlushSurvivesWritesThatAddImmutableMemTables) {
   const int num_keys = static_cast<int>(32 * 4 * max_immutable_memtables);
 
   std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+
+  ASSERT_NE(db, nullptr);
   for (int i = 0; i < num_keys; i++) {
     db->Put(Key(i), value);
   }
 
   for (int i = 0; i < num_keys; i++) {
     ExpectPut(db->Get(Key(i)), value, Key(i));
+  }
+
+  // The bug doesn't always crash: a memtable can be flushed twice while
+  // another one is never flushed. That is only visible in SSTs, so flush
+  // everything (destructor waits for flush jobs) and read from a new DB.
+  db->ForceFlushMemTable();
+  db.reset();
+
+  db = OpenDb(db_name);
+  ASSERT_NE(db, nullptr);
+  for (int i = 0; i < num_keys; i++) {
+    ExpectPut(db->Get(Key(i)), value, Key(i) + " after reopening");
   }
 
   db.reset();
@@ -312,11 +354,15 @@ TEST(KnownBugsTest, DISABLED_FlushSurvivesWritesThatAddImmutableMemTables) {
 //
 // The test writes as fast as it can and watches how much data is in memory
 // only: (bytes that were written) - (total size of SST files). A SST file is
-// counted as soon as it has some bytes, so that number is never overestimated.
+// counted as soon as it has some bytes, and input and output files of a
+// running compaction are both counted. So that number can be underestimated
+// but never overestimated: the test can pass by mistake, it can't fail by
+// mistake.
 //
 // NOTE: this test depends on timing: it fails only if writing is really
-// faster than flushing on the machine that runs it. It also runs into the bug
-// of the previous test (crash), which should be fixed first.
+// faster than flushing on the machine that runs it (2 of 20 runs when it was
+// written, the 18 others crashed because of the bug of the previous test,
+// which should be fixed first). A run that passes proves nothing.
 TEST(KnownBugsTest, DISABLED_WritesAreSlowedDownWhenFlushIsBehind) {
   const std::string db_name = "test_known_bugs_backpressure";
   fs::remove_all(DbDirectory(db_name));
@@ -344,6 +390,8 @@ TEST(KnownBugsTest, DISABLED_WritesAreSlowedDownWhenFlushIsBehind) {
   const std::string value(memtable_size_limit / 32, 'v');
 
   std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+
+  ASSERT_NE(db, nullptr);
 
   uint64_t written_bytes = 0;
   uint64_t next_check = memtable_size_limit;
@@ -399,10 +447,13 @@ TEST(KnownBugsTest, DISABLED_FlushIsRetriedAfterManifestWriteFailure) {
   fs::remove_all(DbDirectory(db_name));
 
   std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
-  PadManifest(db_name);
+
+  ASSERT_NE(db, nullptr);
+  ASSERT_NO_FATAL_FAILURE(PadManifest(db_name));
 
   db->Put(Key(1), Value(1));
-  FlushAndWait(db.get(), db_name, 1 /*expected_records*/);
+  ASSERT_NO_FATAL_FAILURE(
+      FlushAndWait(db.get(), db_name, 1 /*expected_records*/));
 
   const uint64_t manifest_size = fs::file_size(ManifestPath(db_name));
   {
@@ -413,7 +464,11 @@ TEST(KnownBugsTest, DISABLED_FlushIsRetriedAfterManifestWriteFailure) {
     db->Put(Key(2), Value(2));
     db->ForceFlushMemTable();
 
-    // Let the flush run into the failure (it only needs some milliseconds)
+    // Flush writes MANIFEST right after it has created its SST. Wait for that
+    // SST first, otherwise a slow machine could lift the limit before the
+    // write, and the test would pass without having seen any failure.
+    ASSERT_TRUE(WaitUntil(
+        [&db_name]() { return ListSstFiles(db_name).size() >= 2; }));
     std::this_thread::sleep_for(std::chrono::seconds(1));
 
     // Data is still readable, from memtable or from SST
@@ -430,7 +485,9 @@ TEST(KnownBugsTest, DISABLED_FlushIsRetriedAfterManifestWriteFailure) {
       << "Flush, whose write to MANIFEST failed, was never recorded";
   if (!is_flush_recorded) {
     // Destructor of DB would never return (see description of the bug), leak
-    // DB on purpose to let the test finish.
+    // DB on purpose to let the test finish. Its threads and its files stay
+    // open until the process ends, and its directory isn't removed (it is
+    // removed when the test starts).
     (void)db.release();
     return;
   }
@@ -438,6 +495,8 @@ TEST(KnownBugsTest, DISABLED_FlushIsRetriedAfterManifestWriteFailure) {
   db.reset();
 
   db = OpenDb(db_name);
+
+  ASSERT_NE(db, nullptr);
   ExpectPut(db->Get(Key(1)), Value(1), "after reopening");
   ExpectPut(db->Get(Key(2)), Value(2), "after reopening");
   db.reset();
@@ -448,9 +507,12 @@ TEST(KnownBugsTest, DISABLED_FlushIsRetriedAfterManifestWriteFailure) {
 // BUG: when writing MANIFEST fails, DBImpl::ExecuteBackgroundCompaction
 // decreases ref count of the version that it compacted a second time
 // (db/db_impl.cc). That version is the latest one, its ref count becomes 0
-// while it is still being used. Next round of compaction hits
-// assert(ref_count_ >= 1) in Version::DecreaseRefCount (debug build), or makes
-// the counter wrap around (release build).
+// while it is still being used. Next time its ref count is decreased (next
+// round of compaction, or next version that replaces it):
+// - debug build: assert(ref_count_ >= 1) in Version::DecreaseRefCount fails.
+// - release build: counter wraps around. That version is never removed, so
+//   SST files that only it refers to (input files of compaction) are never
+//   deleted.
 //
 // To make ONLY the write of compaction fail, limit of file size must be
 // exactly the size of MANIFEST right after the last flush. That size is
@@ -476,11 +538,13 @@ TEST(KnownBugsTest, DISABLED_CompactionSurvivesManifestWriteFailure) {
   uint64_t size_after_last_flush = 0;
   {
     std::unique_ptr<db::DBImpl> db = OpenDb(reference_db_name);
-    PadManifest(reference_db_name);
+    ASSERT_NE(db, nullptr);
+    ASSERT_NO_FATAL_FAILURE(PadManifest(reference_db_name));
 
     for (int i = 0; i < num_flushes; i++) {
       db->Put(Key(i), Value(i));
-      FlushAndWait(db.get(), reference_db_name, i + 1 /*expected_records*/);
+      ASSERT_NO_FATAL_FAILURE(FlushAndWait(db.get(), reference_db_name,
+                                           i + 1 /*expected_records*/));
     }
 
     // Record of compaction is right behind records of flushes
@@ -499,14 +563,20 @@ TEST(KnownBugsTest, DISABLED_CompactionSurvivesManifestWriteFailure) {
 
   // 2. Same work, but MANIFEST can't grow after the last flush
   std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
-  PadManifest(db_name);
+  ASSERT_NE(db, nullptr);
+  ASSERT_NO_FATAL_FAILURE(PadManifest(db_name));
 
   for (int i = 0; i < num_flushes - 1; i++) {
     db->Put(Key(i), Value(i));
-    FlushAndWait(db.get(), db_name, i + 1 /*expected_records*/);
+    ASSERT_NO_FATAL_FAILURE(
+        FlushAndWait(db.get(), db_name, i + 1 /*expected_records*/));
   }
   ASSERT_EQ(fs::file_size(ManifestPath(db_name)), size_before_last_flush)
       << "MANIFEST of both DBs must have the same size";
+
+  // All of these files are input files of the compaction
+  const std::vector<fs::path> input_files = ListSstFiles(db_name);
+  ASSERT_EQ(input_files.size(), static_cast<size_t>(num_flushes - 1));
 
   {
     // Record of the last flush fits exactly, record of compaction doesn't
@@ -514,9 +584,12 @@ TEST(KnownBugsTest, DISABLED_CompactionSurvivesManifestWriteFailure) {
     ASSERT_TRUE(limit.IsActive());
 
     db->Put(Key(num_flushes - 1), Value(num_flushes - 1));
-    FlushAndWait(db.get(), db_name, num_flushes /*expected_records*/);
+    ASSERT_NO_FATAL_FAILURE(
+        FlushAndWait(db.get(), db_name, num_flushes /*expected_records*/));
 
-    // Compaction is retried each 200ms, let it fail some times
+    // Compaction is retried each 200ms, let it fail some times.
+    // NOTE: a debug build with the bug aborts during this sleep (second round
+    // of compaction), nothing below is executed.
     std::this_thread::sleep_for(std::chrono::seconds(2));
 
     // DB must still work
@@ -536,9 +609,23 @@ TEST(KnownBugsTest, DISABLED_CompactionSurvivesManifestWriteFailure) {
   for (int i = 0; i < num_flushes; i++) {
     ExpectPut(db->Get(Key(i)), Value(i), "after compaction");
   }
+
+  // Version that was compacted is obsolete now. It must be removed, and input
+  // files of compaction with it. This is what catches the bug in a release
+  // build (no assert).
+  EXPECT_TRUE(WaitUntil(
+      [&input_files]() {
+        return std::none_of(
+            input_files.begin(), input_files.end(),
+            [](const fs::path &file) { return fs::exists(file); });
+      },
+      std::chrono::seconds(10)))
+      << "Input files of compaction were never deleted";
   db.reset();
 
   db = OpenDb(db_name);
+
+  ASSERT_NE(db, nullptr);
   for (int i = 0; i < num_flushes; i++) {
     ExpectPut(db->Get(Key(i)), Value(i), "after reopening");
   }
