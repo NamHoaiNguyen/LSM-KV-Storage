@@ -103,7 +103,10 @@ public:
   const std::vector<std::unique_ptr<BaseMemTable>> &GetImmutableMemTables();
 
 private:
-  void Put_(std::string_view key, std::string_view value, TxnId txn_id);
+  // value_type tells whether this operation is PUT or DELETE. It must NOT be
+  // guessed from value, because an empty value is a valid value.
+  void Put_(std::string_view key, std::string_view value, TxnId txn_id,
+            ValueType value_type);
 
   std::unique_ptr<VersionEdit> Recover(std::string_view manifest_path);
 
