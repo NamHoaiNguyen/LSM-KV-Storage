@@ -139,14 +139,15 @@ void TableReaderCache::ExecuteBgThread() const {
 
 db::GetStatus TableReaderCache::GetValue(
     std::string_view key, TxnId txn_id, SSTId table_id, uint64_t file_size,
-    const sstable::BlockReaderCache *const block_reader_cache) const {
+    const std::vector<std::unique_ptr<BlockReaderCache>> &block_reader_caches)
+    const {
   db::GetStatus status;
 
   std::shared_ptr<LRUTableItem> lru_table_item = GetLRUTableItem(table_id);
   if (lru_table_item && lru_table_item->GetTableReader()) {
     // if table reader had already been in cache
     status = lru_table_item->table_reader_->GetValue(
-        key, txn_id, block_reader_cache, lru_table_item->GetTableReader());
+        key, txn_id, block_reader_caches, lru_table_item->GetTableReader());
     {
       std::scoped_lock rwlock_bg(bg_mutex_);
       victim_queue_.push(lru_table_item);
@@ -170,7 +171,7 @@ db::GetStatus TableReaderCache::GetValue(
   auto new_lru_table_item = std::make_shared<LRUTableItem>(
       table_id, std::move(new_table_reader), this);
   status = new_lru_table_item->GetTableReader()->GetValue(
-      key, txn_id, block_reader_cache, new_lru_table_item->GetTableReader());
+      key, txn_id, block_reader_caches, new_lru_table_item->GetTableReader());
 
   {
     std::scoped_lock rwlock_bg(bg_mutex_);

@@ -48,10 +48,12 @@ public:
   TableReaderCache(TableReaderCache &&) = delete;
   TableReaderCache &operator=(TableReaderCache &&) = delete;
 
-  db::GetStatus
-  GetValue(std::string_view key, TxnId txn_id, SSTId table_id,
-           uint64_t file_size,
-           const sstable::BlockReaderCache *const block_reader_cache) const;
+  // block_reader_caches are all shards of block cache (empty if block cache
+  // is disabled)
+  db::GetStatus GetValue(std::string_view key, TxnId txn_id, SSTId table_id,
+                         uint64_t file_size,
+                         const std::vector<std::unique_ptr<BlockReaderCache>>
+                             &block_reader_caches) const;
 
   std::shared_ptr<LRUTableItem>
   AddNewTableReaderThenGet(SSTId table_id,

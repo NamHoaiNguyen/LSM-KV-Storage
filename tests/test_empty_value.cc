@@ -13,6 +13,7 @@
 #include "db/version_manager.h"
 #include "sstable/block_builder.h"
 #include "sstable/block_reader.h"
+#include "sstable/block_reader_cache.h"
 #include "sstable/block_reader_iterator.h"
 #include "sstable/lru_block_item.h"
 #include "sstable/table_reader.h"
@@ -156,7 +157,7 @@ db::GetStatus GetFromLevel0Files(const db::DBImpl *db, std::string_view key) {
     }
 
     status = table_reader->GetValue(key, 0 /*txn_id*/,
-                                    nullptr /*block_reader_cache*/,
+                                    {} /*block_reader_caches*/,
                                     table_reader.get());
     if (status.type == db::ValueType::PUT ||
         status.type == db::ValueType::DELETED) {

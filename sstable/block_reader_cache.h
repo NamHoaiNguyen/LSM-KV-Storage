@@ -20,6 +20,7 @@
 #include <thread>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace kvs {
 
@@ -128,6 +129,16 @@ private:
   // Become ready when background thread (ExecuteBgThread) has finished
   std::future<void> bg_thread_done_;
 };
+
+// Block cache is divided into many shards, each of them is a BlockReaderCache.
+// Return the shard that is responsible for a block, or nullptr if block cache
+// is disabled (there is no shard).
+// The shard is chosen based on identity of the block, NOT on the key that is
+// being looked up. So a block is always looked up in, and added into, the same
+// shard, no matter which of its keys is needed.
+const BlockReaderCache *GetBlockReaderCacheOfBlock(
+    const std::vector<std::unique_ptr<BlockReaderCache>> &block_reader_caches,
+    std::pair<SSTId, BlockOffset> block_info);
 
 } // namespace sstable
 
