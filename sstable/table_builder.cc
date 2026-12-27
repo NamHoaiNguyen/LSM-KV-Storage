@@ -52,7 +52,8 @@ void TableBuilder::AddEntry(std::string_view key, std::string_view value,
   block_largest_key_ = std::string(key);
   table_largest_key_ = std::string(key);
 
-  data_size_ += key.size() + (value.data() ? value.size() : 0);
+  data_size_ +=
+      key.size() + (value_type == db::ValueType::PUT ? value.size() : 0);
 
   if (block_data_->GetBlockSize() >= config_->GetSSTBlockSize()) {
     FlushBlock();
