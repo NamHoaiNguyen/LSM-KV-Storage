@@ -16,9 +16,13 @@ void BlockBuilder::AddEntry(std::string_view key, std::string_view value,
   // Add entry into data entry section
   EncodeDataEntry(key, value, txn_id, value_type);
 
+  // Only PUT entry has value part (value_len + value), even if its value is
+  // empty. Whether value part exists or not depends on type of entry, not on
+  // value itself.
+  const bool has_value = (value_type == db::ValueType::PUT);
   size_t data_entry_size =
       sizeof(uint8_t) + sizeof(uint32_t) + key.size() +
-      (value.data() ? sizeof(uint32_t) + value.size() : 0) + sizeof(TxnId);
+      (has_value ? sizeof(uint32_t) + value.size() : 0) + sizeof(TxnId);
 
   // Add offset info of this entry into offset section
   EncodeOffsetEntry(data_current_offset_, data_entry_size);
@@ -53,9 +57,9 @@ void BlockBuilder::EncodeDataEntry(std::string_view key, std::string_view value,
   const Byte *const key_bytes = reinterpret_cast<const Byte *const>(key.data());
   data_buffer_.insert(data_buffer_.end(), key_bytes, key_bytes + key_len);
 
-  if (value.data()) {
-    assert(value_type == db::ValueType::PUT);
-    // Insert length of value(4 bytes)
+  if (value_type == db::ValueType::PUT) {
+    // Insert length of value(4 bytes). It is always written for a PUT entry,
+    // including the case that value is empty (value_len = 0)
     // Safe, because we limit length of key is less than 2^32
     const uint32_t value_len = static_cast<uint32_t>(value.size());
     const Byte *const value_len_bytes =
