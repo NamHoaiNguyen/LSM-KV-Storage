@@ -104,6 +104,15 @@ DBImpl::~DBImpl() {
   // working at this point.
   thread_pool_->Shutdown();
 
+  // Thread that cleans trash files stopped at step 1, but jobs that were
+  // still running after that (a flush that failed, ...) could add files.
+  // Nobody would ever remove them: files that aren't in MANIFEST are unknown
+  // when DB is opened next time.
+  {
+    std::scoped_lock lock(trash_files_mutex_);
+    RemoveTrashFiles();
+  }
+
   // 4. Nobody uses block reader caches anymore, stop their background threads
   for (auto &block_reader_cache : block_reader_cache_) {
     block_reader_cache->Shutdown();
@@ -246,6 +255,19 @@ std::unique_ptr<VersionEdit> DBImpl::Recover(std::string_view manifest_path) {
   return version_edit;
 }
 
+void DBImpl::RemoveTrashFiles() {
+  while (!trash_files_.empty()) {
+    fs::path file_path(trash_files_.front());
+    trash_files_.pop();
+
+    std::error_code error;
+    if (fs::exists(file_path, error) &&
+        fs::is_regular_file(file_path, error)) {
+      fs::remove(file_path, error);
+    }
+  }
+}
+
 void DBImpl::CleanupTrashFiles() {
   while (!shutdown_) {
     {
@@ -258,15 +280,7 @@ void DBImpl::CleanupTrashFiles() {
         return;
       }
 
-      while (!trash_files_.empty()) {
-        std::string filename = trash_files_.front();
-        trash_files_.pop();
-
-        fs::path file_path(filename);
-        if (fs::exists(file_path) && fs::is_regular_file(file_path)) {
-          fs::remove(file_path);
-        }
-      }
+      RemoveTrashFiles();
     }
   }
 }
@@ -390,6 +404,13 @@ void DBImpl::FlushMemTableJob(uint64_t version) {
     }
   }
 
+  if (memtables.empty()) {
+    // Nothing to flush (flush was forced while memtable was empty). Don't
+    // write an empty record to MANIFEST and don't create a version that is
+    // the same as the latest one.
+    return;
+  }
+
   // Create new SSTs.
   // NOTE: Number of memtables that this job really found is used, NOT a number
   // that was counted by the caller. Otherwise this job could wait for jobs
@@ -405,20 +426,10 @@ void DBImpl::FlushMemTableJob(uint64_t version) {
   all_done.wait();
 
   // Each memtable must have its SST (all of them are at level 0)
-  bool is_flush_success =
-      (version_edit->GetImmutableNewFiles()[0].size() == memtables.size());
-  if (is_flush_success) {
-    version_edit->SetNextTableId(GetNextSSTId());
-    version_edit->SetSequenceNumber(sequence_number_);
-
-    // Apply versionEdit to manifest and fsync to persist data
-    is_flush_success = AddChangesToManifest(version_edit.get());
-  }
-
-  if (!is_flush_success) {
-    // Memtables MUST stay in memory and new version MUST NOT be created. SSTs
-    // of this try aren't in MANIFEST, so they would be lost when DB is opened
-    // next time. No version will ever refer to them, remove them.
+  if (version_edit->GetImmutableNewFiles()[0].size() != memtables.size()) {
+    // At least 1 SST couldn't be created. Memtables MUST stay in memory and
+    // new version MUST NOT be created. SSTs of this try aren't in MANIFEST and
+    // no version refers to them, remove them and try again from the start.
     for (const auto &sst : version_edit->GetImmutableNewFiles()[0]) {
       WakeupBgThreadToCleanupFiles(sst->filename);
     }
@@ -432,6 +443,28 @@ void DBImpl::FlushMemTableJob(uint64_t version) {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     thread_pool_->Enqueue(&DBImpl::FlushMemTableJob, this, version);
     return;
+  }
+
+  version_edit->SetNextTableId(GetNextSSTId());
+  version_edit->SetSequenceNumber(sequence_number_);
+
+  // Apply versionEdit to manifest and fsync to persist data.
+  // NOTE: When that fails, ONLY writing MANIFEST is retried, with the same
+  // record. SSTs MUST NOT be removed or created again: a failure doesn't tell
+  // whether the record reached MANIFEST (it can be appended, then fsync
+  // fails). If it did, MANIFEST refers to these SSTs and DB needs them when
+  // it is opened next time. Having the same record twice in MANIFEST is
+  // harmless, Recover() ignores a table id that it already knows.
+  // Until MANIFEST is written, memtables stay in memory and new version isn't
+  // created.
+  while (!AddChangesToManifest(version_edit.get())) {
+    if (shutdown_) {
+      // DB is closing. Give up instead of retrying forever, otherwise DB
+      // would never be able to close. SSTs are left on disk (see above).
+      return;
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
 
   // Not until this point that latest version is visible
@@ -461,12 +494,17 @@ void DBImpl::CreateNewSST(const BaseMemTable *immutable_memtable,
                           VersionEdit *version_edit, std::latch &work_done) {
   assert(immutable_memtable && version_edit);
 
-  uint64_t sst_id = GetNextSSTId();
-  const std::string filename = db_path_ + std::to_string(sst_id) + ".sst";
-
   // NOTE: work_done MUST be counted down no matter how this job ends (success,
   // failure, exception). FlushMemTableJob waits for it and would wait forever
   // otherwise.
+  struct CountDownOnExit {
+    std::latch &latch;
+    ~CountDownOnExit() { latch.count_down(); }
+  } count_down_on_exit{work_done};
+
+  uint64_t sst_id = GetNextSSTId();
+  const std::string filename = db_path_ + std::to_string(sst_id) + ".sst";
+
   bool is_sst_created = false;
   try {
     sstable::TableBuilder new_sst(std::string(filename), config_.get());
@@ -492,7 +530,7 @@ void DBImpl::CreateNewSST(const BaseMemTable *immutable_memtable,
       }
       is_sst_created = true;
     }
-  } catch (const std::exception &) {
+  } catch (...) {
     // Finish() throws when writing to disk fails. Flush job sees that SST of
     // this memtable is missing and retries.
   }
@@ -502,8 +540,7 @@ void DBImpl::CreateNewSST(const BaseMemTable *immutable_memtable,
     WakeupBgThreadToCleanupFiles(filename);
   }
 
-  // Signal that this worker is done
-  work_done.count_down();
+  // count_down_on_exit signals that this worker is done
 }
 
 bool DBImpl::AddChangesToManifest(const VersionEdit *version_edit) {

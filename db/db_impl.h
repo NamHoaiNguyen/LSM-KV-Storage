@@ -110,6 +110,10 @@ private:
 
   std::unique_ptr<VersionEdit> Recover(std::string_view manifest_path);
 
+  // Remove all files that are in trash_files_.
+  // trash_files_mutex_ MUST be held when calling this method.
+  void RemoveTrashFiles();
+
   // Flush all immutable memtables of a version to SSTs
   void FlushMemTableJob(uint64_t version);
 
