@@ -1,0 +1,550 @@
+#include <gtest/gtest.h>
+
+#include "db/config.h"
+#include "db/db_impl.h"
+#include "db/skiplist.h"
+#include "db/skiplist_iterator.h"
+#include "db/status.h"
+
+// libC++
+#include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+// posix
+#include <sys/resource.h>
+
+// Tests in this file reproduce bugs that are known but NOT fixed yet. Each of
+// them describes the behaviour that is expected from a correct DB, so each of
+// them fails (or crashes) with the current code.
+//
+// All of them are disabled to keep CI green. To see a bug, run its test alone:
+//
+//   ./test_known_bugs --gtest_also_run_disabled_tests \
+//       --gtest_filter='*CloseKeepsDataOfMemTable'
+//
+// The fix of a bug should remove prefix DISABLED_ of its test.
+//
+// NOTE: tests that make writing MANIFEST fail limit the size of every file
+// that this process writes (RLIMIT_FSIZE). Don't redirect output of this
+// binary to a file when running them, use a pipe instead.
+
+namespace fs = std::filesystem;
+
+namespace kvs {
+
+namespace {
+
+constexpr std::chrono::seconds kWaitTimeout{60};
+
+// Each record of MANIFEST starts with this field
+constexpr std::string_view kManifestRecordPrefix = "{\"next_table_id\"";
+
+std::string DbDirectory(const std::string &db_name) {
+  db::Config config(true /*is_testing*/);
+  return config.GetSavedDataPath() + db_name + "/";
+}
+
+std::string ManifestPath(const std::string &db_name) {
+  return DbDirectory(db_name) + "MANIFEST";
+}
+
+std::unique_ptr<db::DBImpl> OpenDb(const std::string &db_name) {
+  auto db = std::make_unique<db::DBImpl>(true /*is_testing*/);
+  EXPECT_TRUE(db->LoadDB(db_name));
+  return db;
+}
+
+bool WaitUntil(const std::function<bool()> &predicate,
+               std::chrono::seconds timeout = kWaitTimeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (predicate()) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  return predicate();
+}
+
+// The manifest is appended (and fsynced) each time a flush or a compaction
+// finishes, so it can be observed from the test without touching any state
+// owned by background threads.
+std::string ReadManifest(const std::string &db_name) {
+  std::ifstream manifest(ManifestPath(db_name), std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(manifest),
+                     std::istreambuf_iterator<char>());
+}
+
+// Offset of each record in MANIFEST
+std::vector<size_t> ManifestRecordOffsets(const std::string &db_name) {
+  const std::string manifest = ReadManifest(db_name);
+
+  std::vector<size_t> offsets;
+  size_t offset = manifest.find(kManifestRecordPrefix);
+  while (offset != std::string::npos) {
+    offsets.push_back(offset);
+    offset = manifest.find(kManifestRecordPrefix, offset + 1);
+  }
+  return offsets;
+}
+
+size_t CountManifestRecords(const std::string &db_name) {
+  return ManifestRecordOffsets(db_name).size();
+}
+
+// Records of MANIFEST are JSON documents, white spaces between them are
+// skipped when MANIFEST is parsed. Padding makes MANIFEST much bigger than any
+// SST file that is created by these tests. So a limit of file size, which is
+// equal to size of MANIFEST, only makes writing MANIFEST fail.
+void PadManifest(const std::string &db_name) {
+  std::ofstream manifest(ManifestPath(db_name),
+                         std::ios::binary | std::ios::app);
+  manifest << std::string(64 * 1024, '\n');
+  manifest.flush();
+  ASSERT_TRUE(manifest.good());
+}
+
+// Total size of all SST files of a DB
+uint64_t SizeOfSstFiles(const std::string &db_name) {
+  uint64_t total_size = 0;
+  std::error_code error;
+  for (const auto &entry :
+       fs::directory_iterator(DbDirectory(db_name), error)) {
+    if (entry.path().extension() != ".sst") {
+      continue;
+    }
+
+    // A file can be deleted (compaction) while the directory is being listed
+    std::error_code size_error;
+    const uintmax_t file_size = fs::file_size(entry.path(), size_error);
+    if (!size_error) {
+      total_size += file_size;
+    }
+  }
+  return total_size;
+}
+
+// As long as an object of this class is alive, each write of this process
+// that would make a file bigger than limit fails (EFBIG).
+class ScopedFileSizeLimit {
+public:
+  explicit ScopedFileSizeLimit(uint64_t limit) {
+    // Kernel also sends SIGXFSZ, default action of which is terminating the
+    // process
+    old_handler_ = std::signal(SIGXFSZ, SIG_IGN);
+
+    if (getrlimit(RLIMIT_FSIZE, &old_limit_) != 0) {
+      return;
+    }
+    struct rlimit new_limit = old_limit_;
+    new_limit.rlim_cur = static_cast<rlim_t>(limit);
+    active_ = (setrlimit(RLIMIT_FSIZE, &new_limit) == 0);
+  }
+
+  ~ScopedFileSizeLimit() { Release(); }
+
+  ScopedFileSizeLimit(const ScopedFileSizeLimit &) = delete;
+  ScopedFileSizeLimit &operator=(const ScopedFileSizeLimit &) = delete;
+
+  bool IsActive() const { return active_; }
+
+  void Release() {
+    if (active_) {
+      setrlimit(RLIMIT_FSIZE, &old_limit_);
+      active_ = false;
+    }
+    if (old_handler_ != SIG_ERR) {
+      std::signal(SIGXFSZ, old_handler_);
+      old_handler_ = SIG_ERR;
+    }
+  }
+
+private:
+  struct rlimit old_limit_ {};
+  void (*old_handler_)(int){SIG_ERR};
+  bool active_{false};
+};
+
+std::string Key(int index) { return "key" + std::to_string(100 + index); }
+
+std::string Value(int index) { return "value" + std::to_string(100 + index); }
+
+void ExpectPut(const db::GetStatus &status, const std::string &value,
+               const std::string &context) {
+  EXPECT_EQ(status.type, db::ValueType::PUT) << context;
+  ASSERT_TRUE(status.value.has_value()) << context;
+  EXPECT_EQ(status.value.value(), value) << context;
+}
+
+// Flush memtable then wait until that flush is recorded in MANIFEST
+void FlushAndWait(db::DBImpl *db, const std::string &db_name,
+                  size_t expected_records) {
+  db->ForceFlushMemTable();
+  ASSERT_TRUE(WaitUntil([&db_name, expected_records]() {
+    return CountManifestRecords(db_name) >= expected_records;
+  })) << "Flush number " << expected_records << " isn't in MANIFEST";
+}
+
+} // namespace
+
+// ============================== SkipList ==============================
+
+// BUG: SkipListIterator::SeekToLast() dereferences the first node without
+// checking that it exists (db/skiplist_iterator.cc). SeekToFirst() works with
+// an empty list, SeekToLast() crashes (null pointer dereference).
+TEST(KnownBugsTest, DISABLED_SeekToLastOnEmptySkipList) {
+  db::SkipList skiplist;
+  db::SkipListIterator iterator(&skiplist);
+
+  iterator.SeekToFirst();
+  EXPECT_FALSE(iterator.IsValid());
+
+  iterator.SeekToLast();
+  EXPECT_FALSE(iterator.IsValid());
+}
+
+// ============================== Close DB ==============================
+
+// BUG: there is no WAL and destructor of DB doesn't flush memtables
+// (DBImpl::~DBImpl in db/db_impl.cc). Everything that is still in memory is
+// lost when DB is closed NORMALLY (not a crash).
+TEST(KnownBugsTest, DISABLED_CloseKeepsDataOfMemTable) {
+  const std::string db_name = "test_known_bugs_close_put";
+  fs::remove_all(DbDirectory(db_name));
+
+  {
+    std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+    db->Put("key", "value");
+    ExpectPut(db->Get("key"), "value", "before closing");
+  }
+
+  {
+    std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+    ExpectPut(db->Get("key"), "value", "after reopening");
+  }
+
+  fs::remove_all(DbDirectory(db_name));
+}
+
+// Same bug, seen from the other side: a key, that was deleted before DB is
+// closed, comes back when DB is opened again.
+TEST(KnownBugsTest, DISABLED_CloseKeepsDeleteOfMemTable) {
+  const std::string db_name = "test_known_bugs_close_delete";
+  fs::remove_all(DbDirectory(db_name));
+
+  {
+    std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+    db->Put("key", "value");
+    FlushAndWait(db.get(), db_name, 1 /*expected_records*/);
+
+    db->Delete("key");
+    EXPECT_NE(db->Get("key").type, db::ValueType::PUT) << "before closing";
+  }
+
+  {
+    std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+    EXPECT_NE(db->Get("key").type, db::ValueType::PUT) << "after reopening";
+  }
+
+  fs::remove_all(DbDirectory(db_name));
+}
+
+// ============================== Write path ==============================
+
+// BUG: DBImpl::FlushMemTableJob gives each DBImpl::CreateNewSST job a
+// REFERENCE to an element of immutable_memtables_ (std::cref), then releases
+// mutex_ (db/db_impl.cc). While those jobs are waiting or running, Put_ can
+// append a new immutable memtable (the vector reallocates its buffer) and
+// another flush can erase elements (elements are shifted). The reference then
+// points to freed memory or to another memtable: crash (CreateNewSST reads a
+// null memtable), or a memtable that is flushed twice while another one is
+// never flushed.
+//
+// Only 1 thread is needed: it just writes, nothing else.
+//
+// NOTE: this test depends on timing, it doesn't crash each time. Run it with
+// --gtest_repeat=20 to see the crash.
+TEST(KnownBugsTest, DISABLED_FlushSurvivesWritesThatAddImmutableMemTables) {
+  const std::string db_name = "test_known_bugs_flush_reference";
+  fs::remove_all(DbDirectory(db_name));
+
+  uint64_t memtable_size_limit = 0;
+  uint64_t max_immutable_memtables = 0;
+  {
+    db::Config config(true /*is_testing*/);
+    ASSERT_TRUE(config.LoadConfig());
+    memtable_size_limit = config.GetPerMemTableSizeLimit();
+    max_immutable_memtables = config.GetMaxImmuMemTablesInMem();
+  }
+
+  // 32 Puts fill a memtable, 4 flushes are triggered
+  const std::string value(memtable_size_limit / 32, 'v');
+  const int num_keys = static_cast<int>(32 * 4 * max_immutable_memtables);
+
+  std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+  for (int i = 0; i < num_keys; i++) {
+    db->Put(Key(i), value);
+  }
+
+  for (int i = 0; i < num_keys; i++) {
+    ExpectPut(db->Get(Key(i)), value, Key(i));
+  }
+
+  db.reset();
+  fs::remove_all(DbDirectory(db_name));
+}
+
+// BUG: DBImpl::Put_ never waits for flush. When writing is faster than
+// flushing, immutable memtables pile up in memory without any limit
+// (MAX_IMMUTABLE_MEMTABLES_IN_MEMORY is only the trigger of flush).
+//
+// The test writes as fast as it can and watches how much data is in memory
+// only: (bytes that were written) - (total size of SST files). A SST file is
+// counted as soon as it has some bytes, so that number is never overestimated.
+//
+// NOTE: this test depends on timing: it fails only if writing is really
+// faster than flushing on the machine that runs it. It also runs into the bug
+// of the previous test (crash), which should be fixed first.
+TEST(KnownBugsTest, DISABLED_WritesAreSlowedDownWhenFlushIsBehind) {
+  const std::string db_name = "test_known_bugs_backpressure";
+  fs::remove_all(DbDirectory(db_name));
+
+  uint64_t memtable_size_limit = 0;
+  uint64_t max_immutable_memtables = 0;
+  {
+    db::Config config(true /*is_testing*/);
+    ASSERT_TRUE(config.LoadConfig());
+    memtable_size_limit = config.GetPerMemTableSizeLimit();
+    max_immutable_memtables = config.GetMaxImmuMemTablesInMem();
+  }
+
+  // Memtables of 1 flush that is running + memtables of the flush that waits
+  // for it + the mutable memtable. A DB that slows writers down never needs
+  // more than that.
+  const uint64_t allowed_bytes_in_memory =
+      (2 * max_immutable_memtables + 1) * memtable_size_limit;
+  // Enough data to go far beyond that limit if nothing stops writers
+  const uint64_t total_bytes =
+      std::min<uint64_t>(16 * max_immutable_memtables * memtable_size_limit,
+                         512 * 1024 * 1024);
+
+  // 32 Puts fill a memtable
+  const std::string value(memtable_size_limit / 32, 'v');
+
+  std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+
+  uint64_t written_bytes = 0;
+  uint64_t next_check = memtable_size_limit;
+  uint64_t max_bytes_in_memory = 0;
+  for (int i = 0; written_bytes < total_bytes; i++) {
+    const std::string key = Key(i);
+    db->Put(key, value);
+    written_bytes += key.size() + value.size();
+
+    // Listing files is slow, it would slow writing down if it was done after
+    // each Put. Once each memtable is enough.
+    if (written_bytes < next_check) {
+      continue;
+    }
+    next_check += memtable_size_limit;
+
+    const uint64_t flushed_bytes = SizeOfSstFiles(db_name);
+    if (written_bytes > flushed_bytes) {
+      max_bytes_in_memory =
+          std::max(max_bytes_in_memory, written_bytes - flushed_bytes);
+    }
+
+    if (max_bytes_in_memory > allowed_bytes_in_memory) {
+      // The bug is proved, don't use more memory
+      break;
+    }
+  }
+
+  std::cout << "Max bytes in memory only: " << max_bytes_in_memory << " ("
+            << max_bytes_in_memory / memtable_size_limit << " memtables)"
+            << std::endl;
+  EXPECT_LE(max_bytes_in_memory, allowed_bytes_in_memory)
+      << "Size of 1 memtable: " << memtable_size_limit
+      << ", flush is triggered by " << max_immutable_memtables
+      << " immutable memtables, bytes written: " << written_bytes;
+
+  db.reset();
+  fs::remove_all(DbDirectory(db_name));
+}
+
+// ============================== MANIFEST ==============================
+
+// BUG: when writing MANIFEST fails, DBImpl::FlushMemTableJob schedules a
+// retry but doesn't return (db/db_impl.cc). It goes on: new version is
+// applied and memtables are removed from memory, although their SST files
+// aren't in MANIFEST. The retry finds no memtable to flush and waits forever
+// on its latch. Results:
+// - SST files of that flush never get into MANIFEST, their data is lost when
+//   DB is opened next time.
+// - 1 background thread is blocked forever, so destructor of DB never returns.
+TEST(KnownBugsTest, DISABLED_FlushIsRetriedAfterManifestWriteFailure) {
+  const std::string db_name = "test_known_bugs_flush_manifest";
+  fs::remove_all(DbDirectory(db_name));
+
+  std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+  PadManifest(db_name);
+
+  db->Put(Key(1), Value(1));
+  FlushAndWait(db.get(), db_name, 1 /*expected_records*/);
+
+  const uint64_t manifest_size = fs::file_size(ManifestPath(db_name));
+  {
+    // MANIFEST can't grow anymore: each write to it fails
+    ScopedFileSizeLimit limit(manifest_size);
+    ASSERT_TRUE(limit.IsActive());
+
+    db->Put(Key(2), Value(2));
+    db->ForceFlushMemTable();
+
+    // Let the flush run into the failure (it only needs some milliseconds)
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+
+    // Data is still readable, from memtable or from SST
+    ExpectPut(db->Get(Key(2)), Value(2), "while MANIFEST can't be written");
+    EXPECT_EQ(fs::file_size(ManifestPath(db_name)), manifest_size);
+  }
+
+  // MANIFEST is writable again. The flush that failed must be retried until
+  // its SST file is recorded in MANIFEST.
+  const bool is_flush_recorded = WaitUntil(
+      [&db_name]() { return CountManifestRecords(db_name) >= 2; },
+      std::chrono::seconds(10));
+  EXPECT_TRUE(is_flush_recorded)
+      << "Flush, whose write to MANIFEST failed, was never recorded";
+  if (!is_flush_recorded) {
+    // Destructor of DB would never return (see description of the bug), leak
+    // DB on purpose to let the test finish.
+    (void)db.release();
+    return;
+  }
+
+  db.reset();
+
+  db = OpenDb(db_name);
+  ExpectPut(db->Get(Key(1)), Value(1), "after reopening");
+  ExpectPut(db->Get(Key(2)), Value(2), "after reopening");
+  db.reset();
+
+  fs::remove_all(DbDirectory(db_name));
+}
+
+// BUG: when writing MANIFEST fails, DBImpl::ExecuteBackgroundCompaction
+// decreases ref count of the version that it compacted a second time
+// (db/db_impl.cc). That version is the latest one, its ref count becomes 0
+// while it is still being used. Next round of compaction hits
+// assert(ref_count_ >= 1) in Version::DecreaseRefCount (debug build), or makes
+// the counter wrap around (release build).
+//
+// To make ONLY the write of compaction fail, limit of file size must be
+// exactly the size of MANIFEST right after the last flush. That size is
+// measured with a first DB that does the same work without any failure
+// (content of MANIFEST is deterministic, name of both DBs have same length).
+TEST(KnownBugsTest, DISABLED_CompactionSurvivesManifestWriteFailure) {
+  const std::string reference_db_name = "test_known_bugs_compact_manifest_a";
+  const std::string db_name = "test_known_bugs_compact_manifest_b";
+  fs::remove_all(DbDirectory(reference_db_name));
+  fs::remove_all(DbDirectory(db_name));
+
+  int num_flushes = 0;
+  {
+    db::Config config(true /*is_testing*/);
+    ASSERT_TRUE(config.LoadConfig());
+    // Compaction starts right after this number of flushes
+    num_flushes = config.GetLvl0SSTCompactionTrigger();
+  }
+  ASSERT_GE(num_flushes, 2);
+
+  // 1. Measure size of MANIFEST before and after the last flush
+  uint64_t size_before_last_flush = 0;
+  uint64_t size_after_last_flush = 0;
+  {
+    std::unique_ptr<db::DBImpl> db = OpenDb(reference_db_name);
+    PadManifest(reference_db_name);
+
+    for (int i = 0; i < num_flushes; i++) {
+      db->Put(Key(i), Value(i));
+      FlushAndWait(db.get(), reference_db_name, i + 1 /*expected_records*/);
+    }
+
+    // Record of compaction is right behind records of flushes
+    ASSERT_TRUE(WaitUntil([&reference_db_name]() {
+      return ReadManifest(reference_db_name).find("delete_files") !=
+             std::string::npos;
+    })) << "Compaction didn't run";
+
+    const std::vector<size_t> offsets =
+        ManifestRecordOffsets(reference_db_name);
+    ASSERT_GT(offsets.size(), static_cast<size_t>(num_flushes));
+    size_before_last_flush = offsets[num_flushes - 1];
+    size_after_last_flush = offsets[num_flushes];
+  }
+  fs::remove_all(DbDirectory(reference_db_name));
+
+  // 2. Same work, but MANIFEST can't grow after the last flush
+  std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+  PadManifest(db_name);
+
+  for (int i = 0; i < num_flushes - 1; i++) {
+    db->Put(Key(i), Value(i));
+    FlushAndWait(db.get(), db_name, i + 1 /*expected_records*/);
+  }
+  ASSERT_EQ(fs::file_size(ManifestPath(db_name)), size_before_last_flush)
+      << "MANIFEST of both DBs must have the same size";
+
+  {
+    // Record of the last flush fits exactly, record of compaction doesn't
+    ScopedFileSizeLimit limit(size_after_last_flush);
+    ASSERT_TRUE(limit.IsActive());
+
+    db->Put(Key(num_flushes - 1), Value(num_flushes - 1));
+    FlushAndWait(db.get(), db_name, num_flushes /*expected_records*/);
+
+    // Compaction is retried each 200ms, let it fail some times
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+
+    // DB must still work
+    for (int i = 0; i < num_flushes; i++) {
+      ExpectPut(db->Get(Key(i)), Value(i), "while MANIFEST can't be written");
+    }
+    EXPECT_EQ(fs::file_size(ManifestPath(db_name)), size_after_last_flush);
+  }
+
+  // MANIFEST is writable again, compaction must succeed now
+  EXPECT_TRUE(WaitUntil(
+      [&db_name]() {
+        return ReadManifest(db_name).find("delete_files") != std::string::npos;
+      },
+      std::chrono::seconds(10)))
+      << "Compaction, whose write to MANIFEST failed, never succeeded";
+  for (int i = 0; i < num_flushes; i++) {
+    ExpectPut(db->Get(Key(i)), Value(i), "after compaction");
+  }
+  db.reset();
+
+  db = OpenDb(db_name);
+  for (int i = 0; i < num_flushes; i++) {
+    ExpectPut(db->Get(Key(i)), Value(i), "after reopening");
+  }
+  db.reset();
+
+  fs::remove_all(DbDirectory(db_name));
+}
+
+} // namespace kvs
