@@ -17,13 +17,28 @@ TableReaderCache::TableReaderCache(const db::DBImpl *db,
     : shutdown_(false), capacity_(db->GetConfig()->GetTotalTablesCache()),
       db_(db), thread_pool_(thread_pool) {
   assert(db_ && thread_pool_);
-  thread_pool_->Enqueue(&TableReaderCache::ExecuteBgThread, this);
+  bg_thread_done_ =
+      thread_pool_->Enqueue(&TableReaderCache::ExecuteBgThread, this);
 }
 
-TableReaderCache::~TableReaderCache() {
-  shutdown_.store(true);
+TableReaderCache::~TableReaderCache() { Shutdown(); }
 
-  bg_cv_.notify_one();
+void TableReaderCache::Shutdown() {
+  {
+    // shutdown_ MUST be changed while holding bg_mutex_. Otherwise background
+    // thread, which has just checked it but hasn't started waiting yet, would
+    // miss the notification below and sleep forever.
+    std::scoped_lock lock_bg(bg_mutex_);
+    shutdown_.store(true);
+  }
+  bg_cv_.notify_all();
+
+  // Background thread is executed by thread pool and it uses data of this
+  // object. So this object can only be destroyed after that thread has
+  // finished.
+  if (bg_thread_done_.valid()) {
+    bg_thread_done_.wait();
+  }
 }
 
 std::shared_ptr<LRUTableItem>

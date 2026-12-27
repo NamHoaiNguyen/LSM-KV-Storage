@@ -14,13 +14,28 @@ namespace sstable {
 BlockReaderCache::BlockReaderCache(int capacity,
                                    const kvs::ThreadPool *const thread_pool)
     : capacity_(capacity), thread_pool_(thread_pool), shutdown_(false) {
-  thread_pool_->Enqueue(&BlockReaderCache::ExecuteBgThread, this);
+  bg_thread_done_ =
+      thread_pool_->Enqueue(&BlockReaderCache::ExecuteBgThread, this);
 }
 
-BlockReaderCache::~BlockReaderCache() {
-  shutdown_.store(true);
+BlockReaderCache::~BlockReaderCache() { Shutdown(); }
 
-  bg_cv_.notify_one();
+void BlockReaderCache::Shutdown() {
+  {
+    // shutdown_ MUST be changed while holding bg_mutex_. Otherwise background
+    // thread, which has just checked it but hasn't started waiting yet, would
+    // miss the notification below and sleep forever.
+    std::scoped_lock lock_bg(bg_mutex_);
+    shutdown_.store(true);
+  }
+  bg_cv_.notify_all();
+
+  // Background thread is executed by thread pool and it uses data of this
+  // object. So this object can only be destroyed after that thread has
+  // finished.
+  if (bg_thread_done_.valid()) {
+    bg_thread_done_.wait();
+  }
 }
 
 std::shared_ptr<LRUBlockItem> BlockReaderCache::GetLRUBlockItem(
