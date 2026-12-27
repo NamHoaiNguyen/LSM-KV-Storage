@@ -25,11 +25,11 @@
 // posix
 #include <sys/resource.h>
 
-// Tests in this file reproduce bugs that are known but NOT fixed yet. Each of
-// them describes the behaviour that is expected from a correct DB, so each of
-// them fails (or crashes) with the current code.
+// Tests in this file reproduce known bugs. Each of them describes the
+// behaviour that is expected from a correct DB.
 //
-// All of them are disabled to keep CI green. To see a bug, run its test alone:
+// Tests of bugs that are NOT fixed yet fail (or crash) with the current code.
+// They are disabled to keep CI green. To see a bug, run its test alone:
 //
 //   ./test_known_bugs --gtest_also_run_disabled_tests \
 //       --gtest_filter='*CloseKeepsDataOfMemTable'
@@ -287,24 +287,24 @@ TEST(KnownBugsTest, DISABLED_CloseKeepsDeleteOfMemTable) {
 
 // ============================== Write path ==============================
 
-// BUG: DBImpl::FlushMemTableJob gives each DBImpl::CreateNewSST job a
-// REFERENCE to an element of immutable_memtables_ (std::cref), then releases
-// mutex_ (db/db_impl.cc). While those jobs are waiting or running, Put_ can
-// append a new immutable memtable (the vector reallocates its buffer) and
-// another flush can erase elements (elements are shifted). The reference then
-// points to freed memory or to another memtable: crash (CreateNewSST reads a
-// null memtable), or a memtable that is flushed twice while another one is
-// never flushed.
+// FIXED BUG (regression test): DBImpl::FlushMemTableJob used to give each
+// DBImpl::CreateNewSST job a REFERENCE to an element of immutable_memtables_
+// (std::cref), then release mutex_. While those jobs were waiting or running,
+// Put_ appended a new immutable memtable (the vector reallocates its buffer)
+// and another flush erased elements (elements are shifted). The reference
+// then pointed to freed memory or to another memtable: crash (CreateNewSST
+// read a null memtable), or a memtable that was flushed twice while another
+// one was never flushed.
 //
 // Only 1 thread is needed: it just writes, nothing else.
 //
-// NOTE: this test depends on timing, it doesn't crash each time (19 of 20 runs
-// when it was written). A run that passes doesn't prove that the bug is gone,
-// run it with --gtest_repeat=20.
+// NOTE: this test depends on timing, the bug didn't crash each time (19 of 20
+// runs). A run that passes doesn't prove that the bug is gone, run it with
+// --gtest_repeat=20.
 // NOTE: reads of this test run while flush and compaction are running, so
 // they can also hit the race on ref count of Version (DBImpl::Get), which is
 // another bug.
-TEST(KnownBugsTest, DISABLED_FlushSurvivesWritesThatAddImmutableMemTables) {
+TEST(KnownBugsTest, FlushSurvivesWritesThatAddImmutableMemTables) {
   const std::string db_name = "test_known_bugs_flush_reference";
   fs::remove_all(DbDirectory(db_name));
 
@@ -360,9 +360,8 @@ TEST(KnownBugsTest, DISABLED_FlushSurvivesWritesThatAddImmutableMemTables) {
 // mistake.
 //
 // NOTE: this test depends on timing: it fails only if writing is really
-// faster than flushing on the machine that runs it (2 of 20 runs when it was
-// written, the 18 others crashed because of the bug of the previous test,
-// which should be fixed first). A run that passes proves nothing.
+// faster than flushing on the machine that runs it. A run that passes proves
+// nothing.
 TEST(KnownBugsTest, DISABLED_WritesAreSlowedDownWhenFlushIsBehind) {
   const std::string db_name = "test_known_bugs_backpressure";
   fs::remove_all(DbDirectory(db_name));
@@ -434,15 +433,16 @@ TEST(KnownBugsTest, DISABLED_WritesAreSlowedDownWhenFlushIsBehind) {
 
 // ============================== MANIFEST ==============================
 
-// BUG: when writing MANIFEST fails, DBImpl::FlushMemTableJob schedules a
-// retry but doesn't return (db/db_impl.cc). It goes on: new version is
-// applied and memtables are removed from memory, although their SST files
-// aren't in MANIFEST. The retry finds no memtable to flush and waits forever
-// on its latch. Results:
-// - SST files of that flush never get into MANIFEST, their data is lost when
-//   DB is opened next time.
-// - 1 background thread is blocked forever, so destructor of DB never returns.
-TEST(KnownBugsTest, DISABLED_FlushIsRetriedAfterManifestWriteFailure) {
+// FIXED BUG (regression test): when writing MANIFEST failed,
+// DBImpl::FlushMemTableJob scheduled a retry but didn't return. It went on:
+// new version was applied and memtables were removed from memory, although
+// their SST files weren't in MANIFEST. The retry found no memtable to flush
+// and waited forever on its latch. Results:
+// - SST files of that flush never got into MANIFEST, their data was lost when
+//   DB was opened next time.
+// - 1 background thread was blocked forever, so destructor of DB never
+//   returned.
+TEST(KnownBugsTest, FlushIsRetriedAfterManifestWriteFailure) {
   const std::string db_name = "test_known_bugs_flush_manifest";
   fs::remove_all(DbDirectory(db_name));
 
@@ -493,6 +493,73 @@ TEST(KnownBugsTest, DISABLED_FlushIsRetriedAfterManifestWriteFailure) {
   }
 
   db.reset();
+
+  db = OpenDb(db_name);
+
+  ASSERT_NE(db, nullptr);
+  ExpectPut(db->Get(Key(1)), Value(1), "after reopening");
+  ExpectPut(db->Get(Key(2)), Value(2), "after reopening");
+  db.reset();
+
+  fs::remove_all(DbDirectory(db_name));
+}
+
+// FIXED BUG (regression test): when writing a SST failed during flush,
+// - TableBuilder::Finish() throws. DBImpl::CreateNewSST left without counting
+//   its latch down, so DBImpl::FlushMemTableJob waited forever (and so did
+//   destructor of DB).
+// - If the SST couldn't even be opened, FlushMemTableJob didn't notice that a
+//   SST was missing (number of memtables was compared with number of levels
+//   instead of number of new SSTs). Memtable was removed from memory without
+//   being flushed.
+TEST(KnownBugsTest, FlushIsRetriedAfterSstWriteFailure) {
+  const std::string db_name = "test_known_bugs_flush_sst";
+  fs::remove_all(DbDirectory(db_name));
+
+  std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+
+  ASSERT_NE(db, nullptr);
+
+  db->Put(Key(1), Value(1));
+  ASSERT_NO_FATAL_FAILURE(
+      FlushAndWait(db.get(), db_name, 1 /*expected_records*/));
+
+  {
+    // Nothing can be written to any file
+    ScopedFileSizeLimit limit(0);
+    ASSERT_TRUE(limit.IsActive());
+
+    db->Put(Key(2), Value(2));
+    db->ForceFlushMemTable();
+
+    // Let the flush fail some times (it is retried each 100ms)
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+
+    // Memtable that couldn't be flushed must still be in memory
+    ExpectPut(db->Get(Key(2)), Value(2), "while SST can't be written");
+    EXPECT_EQ(CountManifestRecords(db_name), 1u);
+  }
+
+  // Files are writable again, the flush must succeed now
+  const bool is_flush_recorded = WaitUntil(
+      [&db_name]() { return CountManifestRecords(db_name) >= 2; },
+      std::chrono::seconds(10));
+  EXPECT_TRUE(is_flush_recorded)
+      << "Flush, whose SST couldn't be written, was never recorded";
+  if (!is_flush_recorded) {
+    // Destructor of DB would never return (see description of the bug), leak
+    // DB on purpose to let the test finish. Its threads and its files stay
+    // open until the process ends, and its directory isn't removed (it is
+    // removed when the test starts).
+    (void)db.release();
+    return;
+  }
+
+  db.reset();
+
+  // Only SSTs that are in MANIFEST are left: 1 for each flush. SSTs of tries
+  // that failed were removed.
+  EXPECT_EQ(ListSstFiles(db_name).size(), 2u);
 
   db = OpenDb(db_name);
 

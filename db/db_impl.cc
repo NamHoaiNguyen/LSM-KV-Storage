@@ -34,8 +34,10 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <numeric>
 #include <ranges>
 
@@ -345,7 +347,7 @@ void DBImpl::Put_(std::string_view key, std::string_view value, TxnId txn_id,
     if (num_flush_memtables >= config_->GetMaxImmuMemTablesInMem()) {
       // Flush thread to flush memtable to disk
       thread_pool_->Enqueue(&DBImpl::FlushMemTableJob, this,
-                            memtable_version_.load(), num_flush_memtables);
+                            memtable_version_.load());
       memtable_version_.fetch_add(1);
     }
 
@@ -356,49 +358,71 @@ void DBImpl::Put_(std::string_view key, std::string_view value, TxnId txn_id,
 
 // Just for testing
 void DBImpl::ForceFlushMemTable() {
-  int num_flush_memtables{0};
-
   std::scoped_lock lock(mutex_);
   if (memtable_->GetMemTableSize() != 0) {
     immutable_memtables_.push_back(std::move(memtable_));
   }
-  num_flush_memtables =
-      std::count_if(immutable_memtables_.begin(), immutable_memtables_.end(),
-                    [version = memtable_version_.load()](const auto &elem) {
-                      return elem->GetVersion() == version;
-                    });
-  // FlushMemTableJob(memtable_version_.load(), num_flush_memtables);
   thread_pool_->Enqueue(&DBImpl::FlushMemTableJob, this,
-                        memtable_version_.load(), num_flush_memtables);
+                        memtable_version_.load());
   memtable_version_.fetch_add(1);
 
   // Create new memtable
   memtable_ = std::make_unique<MemTable>(memtable_version_.load());
 }
 
-void DBImpl::FlushMemTableJob(uint64_t version, int num_flush_memtables) {
-  // Create new SSTs
-  std::latch all_done(num_flush_memtables);
-  auto version_edit = std::make_unique<VersionEdit>(config_->GetSSTNumLvels());
-
-  int total_flushed_memtable = 0;
+void DBImpl::FlushMemTableJob(uint64_t version) {
+  // Find memtables that need to be flushed.
+  // NOTE: Jobs that create SSTs MUST get pointers to memtables, NOT references
+  // to elements of immutable_memtables_. Those jobs run without holding
+  // mutex_. Meanwhile immutable_memtables_ can be changed: a writer appends a
+  // new immutable memtable (buffer of vector is reallocated) or another flush
+  // erases its memtables (elements are shifted). A reference to an element
+  // would then point to freed memory or to another memtable.
+  // Memtables themselves stay alive: memtables of a version are only erased by
+  // the flush job of that version, which is this job.
+  std::vector<const BaseMemTable *> memtables;
   {
     std::scoped_lock rwlock(mutex_);
     for (const auto &immutable_memtable : immutable_memtables_) {
-
       if (immutable_memtable->GetVersion() == version) {
-        total_flushed_memtable++;
-        thread_pool_->Enqueue(&DBImpl::CreateNewSST, this,
-                              std::cref(immutable_memtable), version_edit.get(),
-                              std::ref(all_done));
+        memtables.push_back(immutable_memtable.get());
       }
     }
+  }
+
+  // Create new SSTs.
+  // NOTE: Number of memtables that this job really found is used, NOT a number
+  // that was counted by the caller. Otherwise this job could wait for jobs
+  // that don't exist.
+  std::latch all_done(memtables.size());
+  auto version_edit = std::make_unique<VersionEdit>(config_->GetSSTNumLvels());
+  for (const BaseMemTable *memtable : memtables) {
+    thread_pool_->Enqueue(&DBImpl::CreateNewSST, this, memtable,
+                          version_edit.get(), std::ref(all_done));
   }
 
   // Wait until all workers have finished
   all_done.wait();
 
-  if (total_flushed_memtable > version_edit->GetImmutableNewFiles().size()) {
+  // Each memtable must have its SST (all of them are at level 0)
+  bool is_flush_success =
+      (version_edit->GetImmutableNewFiles()[0].size() == memtables.size());
+  if (is_flush_success) {
+    version_edit->SetNextTableId(GetNextSSTId());
+    version_edit->SetSequenceNumber(sequence_number_);
+
+    // Apply versionEdit to manifest and fsync to persist data
+    is_flush_success = AddChangesToManifest(version_edit.get());
+  }
+
+  if (!is_flush_success) {
+    // Memtables MUST stay in memory and new version MUST NOT be created. SSTs
+    // of this try aren't in MANIFEST, so they would be lost when DB is opened
+    // next time. No version will ever refer to them, remove them.
+    for (const auto &sst : version_edit->GetImmutableNewFiles()[0]) {
+      WakeupBgThreadToCleanupFiles(sst->filename);
+    }
+
     if (shutdown_) {
       // DB is closing. Give up instead of retrying forever, otherwise DB
       // would never be able to close.
@@ -406,19 +430,8 @@ void DBImpl::FlushMemTableJob(uint64_t version, int num_flush_memtables) {
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    thread_pool_->Enqueue(&DBImpl::FlushMemTableJob, this, version,
-                          num_flush_memtables);
+    thread_pool_->Enqueue(&DBImpl::FlushMemTableJob, this, version);
     return;
-  }
-
-  version_edit->SetNextTableId(GetNextSSTId());
-  version_edit->SetSequenceNumber(sequence_number_);
-
-  // Apply versionEdit to manifest and fsync to persist data
-  if (!AddChangesToManifest(version_edit.get()) && !shutdown_) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    thread_pool_->Enqueue(&DBImpl::FlushMemTableJob, this, version,
-                          num_flush_memtables);
   }
 
   // Not until this point that latest version is visible
@@ -426,52 +439,67 @@ void DBImpl::FlushMemTableJob(uint64_t version, int num_flush_memtables) {
 
   // Notify to let writing continues.
   // NOTE: new writes are only allowed after new version is VISIBLE
+  // NOTE: memtables are only moved out of immutable_memtables_ while holding
+  // mutex_. They are destroyed after mutex_ is released, because freeing a
+  // memtable takes time and nobody is able to read or write meanwhile.
+  std::vector<std::unique_ptr<BaseMemTable>> flushed_memtables;
   {
     std::scoped_lock rwlock(mutex_);
-    immutable_memtables_.erase(
-        std::remove_if(immutable_memtables_.begin(), immutable_memtables_.end(),
-                       [version](const auto &elem) {
-                         return elem->GetVersion() == version;
-                       }),
-        immutable_memtables_.end());
+    auto first_flushed = std::stable_partition(
+        immutable_memtables_.begin(), immutable_memtables_.end(),
+        [version](const auto &elem) { return elem->GetVersion() != version; });
+    std::move(first_flushed, immutable_memtables_.end(),
+              std::back_inserter(flushed_memtables));
+    immutable_memtables_.erase(first_flushed, immutable_memtables_.end());
   }
+  flushed_memtables.clear();
 
   MaybeScheduleCompaction();
 }
 
-void DBImpl::CreateNewSST(
-    const std::unique_ptr<BaseMemTable> &immutable_memtable,
-    VersionEdit *version_edit, std::latch &work_done) {
-  assert(version_edit);
+void DBImpl::CreateNewSST(const BaseMemTable *immutable_memtable,
+                          VersionEdit *version_edit, std::latch &work_done) {
+  assert(immutable_memtable && version_edit);
 
   uint64_t sst_id = GetNextSSTId();
-  std::string filename = db_path_ + std::to_string(sst_id) + ".sst";
-  sstable::TableBuilder new_sst(std::move(filename), config_.get());
+  const std::string filename = db_path_ + std::to_string(sst_id) + ".sst";
 
-  if (!new_sst.Open()) {
-    filename = db_path_ + std::to_string(sst_id) + ".sst";
+  // NOTE: work_done MUST be counted down no matter how this job ends (success,
+  // failure, exception). FlushMemTableJob waits for it and would wait forever
+  // otherwise.
+  bool is_sst_created = false;
+  try {
+    sstable::TableBuilder new_sst(std::string(filename), config_.get());
+
+    if (new_sst.Open()) {
+      auto iterator = std::make_unique<MemTableIterator>(immutable_memtable);
+      // Iterate through all key/value pairs to add them to sst
+      for (iterator->SeekToFirst(); iterator->IsValid(); iterator->Next()) {
+        new_sst.AddEntry(iterator->GetKey(), iterator->GetValue(),
+                         iterator->GetTransactionId(), iterator->GetType());
+      }
+
+      // All of key/value pairs had been written to sst. SST should be flushed
+      // to disk
+      new_sst.Finish();
+
+      {
+        std::scoped_lock lock(mutex_);
+        version_edit->AddNewFiles(sst_id, 0 /*level*/, new_sst.GetFileSize(),
+                                  new_sst.GetSmallestKey(),
+                                  new_sst.GetLargestKey(),
+                                  std::string(filename));
+      }
+      is_sst_created = true;
+    }
+  } catch (const std::exception &) {
+    // Finish() throws when writing to disk fails. Flush job sees that SST of
+    // this memtable is missing and retries.
+  }
+
+  if (!is_sst_created) {
+    // File is closed at this point (TableBuilder is destroyed)
     WakeupBgThreadToCleanupFiles(filename);
-    work_done.count_down();
-    return;
-  }
-
-  auto iterator = std::make_unique<MemTableIterator>(immutable_memtable.get());
-  // Iterate through all key/value pairs to add them to sst
-  for (iterator->SeekToFirst(); iterator->IsValid(); iterator->Next()) {
-    new_sst.AddEntry(iterator->GetKey(), iterator->GetValue(),
-                     iterator->GetTransactionId(), iterator->GetType());
-  }
-
-  // All of key/value pairs had been written to sst. SST should be flushed to
-  // disk
-  new_sst.Finish();
-
-  {
-    std::scoped_lock lock(mutex_);
-    std::string filename = db_path_ + std::to_string(sst_id) + ".sst";
-    version_edit->AddNewFiles(sst_id, 0 /*level*/, new_sst.GetFileSize(),
-                              new_sst.GetSmallestKey(), new_sst.GetLargestKey(),
-                              std::move(filename));
   }
 
   // Signal that this worker is done
