@@ -5,6 +5,7 @@
 #include "db/db_impl.h"
 #include "db/version.h"
 #include "db/version_manager.h"
+#include "test_scale.h"
 
 // libC++
 #include <filesystem>
@@ -54,7 +55,7 @@ TEST(VersionTest, CreateOnlyOneVersion) {
   const Config *const config = db->GetConfig();
 
   // That number of key/value pairs is enough to create a new sst
-  const int nums_elem = 10000000;
+  const int nums_elem = test::Scaled(10000000);
 
   // When db is first loaded, number of older version = 0
   EXPECT_EQ(db->GetVersionManager()->GetVersions().size(), 0);
@@ -98,7 +99,7 @@ TEST(VersionTest, GetFromSST) {
   const Config *const config = db->GetConfig();
 
   // That number of key/value pairs will create a new sst
-  const int nums_elem = 1000000;
+  const int nums_elem = test::Scaled(1000000);
 
   std::string key, value;
   for (int i = 0; i < nums_elem; i++) {
@@ -142,7 +143,7 @@ TEST(VersionTest, ConcurrentPutSingleGet) {
   db->LoadDB("test");
   const Config *const config = db->GetConfig();
 
-  const int nums_elem_each_thread = 500000;
+  const int nums_elem_each_thread = test::Scaled(500000);
 
   unsigned int num_threads = std::thread::hardware_concurrency();
   if (num_threads == 0) {
@@ -219,7 +220,7 @@ TEST(VersionTest, FreeObsoleteVersions) {
   db->LoadDB("test");
   const Config *const config = db->GetConfig();
 
-  const int nums_elem_each_thread = 1000000;
+  const int nums_elem_each_thread = test::Scaled(1000000);
   unsigned int num_read_threads = 10;
   unsigned int num_write_threads = 10;
 

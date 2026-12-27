@@ -17,6 +17,7 @@
 #include "sstable/table_reader.h"
 #include "sstable/table_reader_cache.h"
 #include "sstable/table_reader_iterator.h"
+#include "test_scale.h"
 
 // libC++
 #include <algorithm>
@@ -151,7 +152,7 @@ TEST(TableTest, CreateTable) {
   auto db = std::make_unique<db::DBImpl>(true /*is_testing*/);
   db->LoadDB("test");
   const db::Config *const config = db->GetConfig();
-  const int nums_elems = 10000000;
+  const int nums_elems = test::Scaled(10000000);
 
   size_t memtable_size = 0;
   std::string key, value, smallest_key, largest_key;
@@ -197,7 +198,7 @@ TEST(TableTest, BasicTableReader) {
   auto db = std::make_unique<db::DBImpl>(true /*is_testing*/);
   db->LoadDB("test");
   const db::Config *const config = db->GetConfig();
-  const int nums_elems = 10000000;
+  const int nums_elems = test::Scaled(10000000);
 
   size_t memtable_size = 0;
   std::string key, value, smallest_key, largest_key;
@@ -260,7 +261,7 @@ TEST(TableTest, TableReaderIterator) {
 
   const db::Config *const config = db->GetConfig();
   // That number of key/value pairs is enough to create a new sst
-  const int nums_elem = 10000000;
+  const int nums_elem = test::Scaled(10000000);
 
   // When db is first loaded, number of older version = 0
   EXPECT_EQ(db->GetVersionManager()->GetVersions().size(), 0);

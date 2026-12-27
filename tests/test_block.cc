@@ -14,6 +14,7 @@
 #include "sstable/lru_block_item.h"
 #include "sstable/table_builder.h"
 #include "sstable/table_reader.h"
+#include "test_scale.h"
 
 // libC++
 #include <cmath>
@@ -192,7 +193,7 @@ TEST(BlockTest, BlockReaderIterator) {
 
   const db::Config *const config = db->GetConfig();
   // That number of key/value pairs is enough to create a new sst
-  const int nums_elem = 10000000;
+  const int nums_elem = test::Scaled(10000000);
 
   // When db is first loaded, number of older version = 0
   EXPECT_EQ(db->GetVersionManager()->GetVersions().size(), 0);
