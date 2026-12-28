@@ -374,8 +374,10 @@ bool Compact::IsBaseLevelForKey(std::string_view key) {
   for (int level = level_to_compact_ + 2;
        level < db_->GetConfig()->GetSSTNumLvels(); level++) {
     for (const auto &sst_metadata : list_sst_metadata[level]) {
+      // Key is in range [smallest key, largest key] of this file, so this
+      // file may contain the key
       if (sst_metadata->smallest_key <= key &&
-          key <= sst_metadata->smallest_key) {
+          key <= sst_metadata->largest_key) {
         return false;
       }
     }
