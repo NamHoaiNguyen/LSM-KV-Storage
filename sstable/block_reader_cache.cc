@@ -97,7 +97,7 @@ std::shared_ptr<LRUBlockItem> BlockReaderCache::AddNewBlockReaderThenGet(
 
   if (iterator->second->GetRefCount() < 1) {
     // This BlockReader should be put in free_list_
-    free_list_.push_back(block_info);
+    AddToFreeList(block_info);
   }
 
   return iterator->second;
@@ -105,31 +105,49 @@ std::shared_ptr<LRUBlockItem> BlockReaderCache::AddNewBlockReaderThenGet(
 
 // NOT THREAD-SAFE
 bool BlockReaderCache::Evict() const {
-  if (free_list_.empty() || block_reader_cache_.empty()) {
-    return false;
-  }
-
-  std::pair<SSTId, BlockOffset> block_info = free_list_.front();
-  assert(!free_list_.empty());
-  free_list_.pop_front();
-  auto iterator = block_reader_cache_.find(block_info);
-
-  while (iterator != block_reader_cache_.end() &&
-         iterator->second->GetRefCount() >= 1 && !free_list_.empty()) {
-    block_info = free_list_.front();
-    iterator = block_reader_cache_.find(block_info);
+  while (!free_list_.empty() && !block_reader_cache_.empty()) {
+    std::pair<SSTId, BlockOffset> block_info = free_list_.front();
     free_list_.pop_front();
+    blocks_in_free_list_.erase(block_info);
+
+    auto iterator = block_reader_cache_.find(block_info);
+    if (iterator == block_reader_cache_.end() ||
+        iterator->second->GetRefCount() >= 1) {
+      // Stale entry: this block isn't in cache anymore, or it is in use
+      // again. A block in use MUST stay in cache, it is added into free_list_
+      // again when it is released.
+      continue;
+    }
+
+    // Erase from cache
+    block_reader_cache_.erase(iterator);
+    return true;
   }
 
-  // Erase from cache
-  auto deleted = block_reader_cache_.erase(block_info);
-  return (deleted == 0) ? Evict() : true;
+  return false;
 }
 
 void BlockReaderCache::AddVictim(
     std::pair<SSTId, BlockOffset> block_info) const {
   std::scoped_lock rwlock(mutex_);
-  free_list_.push_back(block_info);
+  AddToFreeList(block_info);
+}
+
+// NOT THREAD-SAFE
+void BlockReaderCache::AddToFreeList(
+    std::pair<SSTId, BlockOffset> block_info) const {
+  // A block is released after EACH operation that uses it (each read that
+  // finds it in cache), while an entry of free_list_ is only removed when
+  // cache is full. So only 1 entry is kept for each block, otherwise
+  // free_list_ grows forever.
+  if (blocks_in_free_list_.insert(block_info).second) {
+    free_list_.push_back(block_info);
+  }
+}
+
+size_t BlockReaderCache::GetFreeListSize() const {
+  std::shared_lock rlock(mutex_);
+  return free_list_.size();
 }
 
 void BlockReaderCache::ExecuteBgThread() const {
