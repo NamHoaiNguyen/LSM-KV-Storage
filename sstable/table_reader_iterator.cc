@@ -122,10 +122,14 @@ TableReaderIterator::GetBlockOffsetAndSizeBaseOnIndex() {
 void TableReaderIterator::CreateNewBlockReaderIterator(
     std::pair<BlockOffset, BlockSize> block_info) {
   SSTId table_id = table_reader_->table_id_;
-  for (int i = 0; i < block_reader_cache_.size(); i++) {
-    // Look up block in cache
+  // Look up block in cache. A block is only cached by the shard that is
+  // responsible for it, so other shards don't need to be asked.
+  const BlockReaderCache *const block_reader_cache =
+      GetBlockReaderCacheOfBlock(block_reader_cache_,
+                                 {table_id, block_info.first});
+  if (block_reader_cache) {
     std::shared_ptr<LRUBlockItem> block_reader =
-        block_reader_cache_[i]->GetLRUBlockItem({table_id, block_info.first});
+        block_reader_cache->GetLRUBlockItem({table_id, block_info.first});
     if (block_reader) {
       // if had already been in cache
       block_reader_iterator_.reset(new BlockReaderIterator(block_reader));

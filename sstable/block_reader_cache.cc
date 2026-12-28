@@ -7,6 +7,24 @@
 #include "sstable/table_reader.h"
 #include "sstable/table_reader_cache.h"
 
+namespace {
+
+// Offsets of blocks of an SST are far from being random (they are around
+// multiples of block size), so all bits of sst id and block offset are mixed
+// (finalizer of MurmurHash3) to spread blocks evenly over shards.
+uint64_t HashBlock(std::pair<kvs::SSTId, kvs::BlockOffset> block_info) {
+  uint64_t hash = block_info.first * 0x9E3779B97F4A7C15ULL + block_info.second;
+  hash ^= hash >> 33;
+  hash *= 0xFF51AFD7ED558CCDULL;
+  hash ^= hash >> 33;
+  hash *= 0xC4CEB9FE1A85EC53ULL;
+  hash ^= hash >> 33;
+
+  return hash;
+}
+
+} // namespace
+
 namespace kvs {
 
 namespace sstable {
@@ -187,6 +205,17 @@ BlockReaderCache::GetValue(std::string_view key, TxnId txn_id,
   }
 
   return status;
+}
+
+const BlockReaderCache *GetBlockReaderCacheOfBlock(
+    const std::vector<std::unique_ptr<BlockReaderCache>> &block_reader_caches,
+    std::pair<SSTId, BlockOffset> block_info) {
+  if (block_reader_caches.empty()) {
+    return nullptr;
+  }
+
+  return block_reader_caches[HashBlock(block_info) % block_reader_caches.size()]
+      .get();
 }
 
 } // namespace sstable
