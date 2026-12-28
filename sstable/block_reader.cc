@@ -20,39 +20,46 @@ BlockReader::BlockReader(std::unique_ptr<BlockReaderData> block_reader_data)
 db::GetStatus BlockReader::GetValue(std::string_view key, TxnId txn_id) const {
   db::GetStatus status;
 
-  // Binary search key in block based on offset
+  // A key can show up many times in a block (one data entry for each time it
+  // was written), and data entries having the same key are sorted from newest
+  // to oldest. So the entry to return is the FIRST one whose key is equal to
+  // "key". Look for the first data entry whose key is >= "key" (lower bound)
+  // instead of stopping at whichever entry binary search meets first,
+  // otherwise an older value of key can be returned.
   int64_t left = 0;
-  int64_t right = total_data_entries_ - 1;
-
-  while (left <= right) {
+  int64_t right = static_cast<int64_t>(total_data_entries_);
+  while (left < right) {
     int64_t mid = left + (right - left) / 2;
-
-    // Get value type of data entry
-    uint64_t data_entry_offset = data_entries_offset_info_[mid];
-    // assert(data_entry_offset == data_entries_offset_info_[mid]);
-    db::ValueType value_type = GetValueTypeFromDataEntry(data_entry_offset);
-    assert(value_type == db::ValueType::PUT ||
-           value_type == db::ValueType::DELETED);
-
-    // Get key and(or) value of data entry
-    auto key_in_block = GetKeyFromDataEntry(data_entry_offset);
-    if (key_in_block == key) {
-      status.type = value_type;
-      if (status.type == db::ValueType::DELETED) {
-        // entry is deleted, value of entry is empty
-        status.value = std::nullopt;
-        return status;
-      }
-
-      status.value = GetValueFromDataEntry(data_entry_offset);
-      return status;
-    } else if (key_in_block < key) {
+    if (GetKeyFromDataEntry(data_entries_offset_info_[mid]) < key) {
       left = mid + 1;
     } else {
-      right = mid - 1;
+      right = mid;
     }
   }
 
+  if (left >= static_cast<int64_t>(total_data_entries_)) {
+    // All keys in block are smaller than key
+    return status;
+  }
+
+  uint64_t data_entry_offset = data_entries_offset_info_[left];
+  if (GetKeyFromDataEntry(data_entry_offset) != key) {
+    return status;
+  }
+
+  // Get value type of data entry
+  db::ValueType value_type = GetValueTypeFromDataEntry(data_entry_offset);
+  assert(value_type == db::ValueType::PUT ||
+         value_type == db::ValueType::DELETED);
+
+  status.type = value_type;
+  if (status.type == db::ValueType::DELETED) {
+    // entry is deleted, value of entry is empty
+    status.value = std::nullopt;
+    return status;
+  }
+
+  status.value = GetValueFromDataEntry(data_entry_offset);
   return status;
 }
 
@@ -104,11 +111,15 @@ BlockReader::GetValueFromDataEntry(uint64_t data_entry_offset) const {
 TxnId BlockReader::GetTransactionIdFromDataEntry(
     uint64_t data_entry_offset) const {
   std::string_view key = GetKeyFromDataEntry(data_entry_offset);
-  std::string_view value = GetValueFromDataEntry(data_entry_offset);
 
   uint64_t start_txnid_offset =
-      data_entry_offset + sizeof(uint8_t) + sizeof(uint32_t) + key.size() +
-      (value.empty() ? 0 : sizeof(uint32_t) + value.size());
+      data_entry_offset + sizeof(uint8_t) + sizeof(uint32_t) + key.size();
+  if (GetValueTypeFromDataEntry(data_entry_offset) == db::ValueType::PUT) {
+    // A PUT entry always has value part (value_len + value), even if value is
+    // empty. Skipping it must depend on type of entry, not on value's length.
+    std::string_view value = GetValueFromDataEntry(data_entry_offset);
+    start_txnid_offset += sizeof(uint32_t) + value.size();
+  }
 
   return *reinterpret_cast<const TxnId *>(&buffer_[start_txnid_offset]);
 }

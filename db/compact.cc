@@ -17,6 +17,7 @@
 
 // libC++
 #include <cassert>
+#include <string>
 
 namespace kvs {
 
@@ -133,8 +134,12 @@ Compact::GetOverlappingSSTLvl0(std::string_view smallest_key,
     }
 
     // Because smallest key and/or smallest key is updated, need another call to
-    // get all overlapping SST lvl0 files
-    GetOverlappingSSTLvl0(smallest_key, largest_key, oldest_sst_index);
+    // get all overlapping SST lvl0 files.
+    // NOTE: That call can update smallest key and/or largest key again, so its
+    // result MUST be returned. Otherwise the caller gets a range that doesn't
+    // cover all files in files_need_compaction_[0] and misses overlapping SST
+    // files at next level.
+    return GetOverlappingSSTLvl0(smallest_key, largest_key, oldest_sst_index);
   }
 
   return {smallest_key, largest_key};
@@ -247,7 +252,11 @@ bool Compact::DoCompactJob() {
     return false;
   }
 
-  std::string_view last_current_key = std::string_view{};
+  // NOTE: This MUST own its data. Keys returned by the iterator are views into
+  // a block buffer, and that buffer can be freed as soon as the iterator moves
+  // to the next block. Keeping a std::string_view across iterator->Next()
+  // would leave it dangling.
+  std::string last_current_key;
   TxnId last_txn_id = INVALID_TXN_ID;
   db::ValueType last_type = db::ValueType::NOT_FOUND;
 
@@ -369,8 +378,10 @@ bool Compact::IsBaseLevelForKey(std::string_view key) {
   for (int level = level_to_compact_ + 2;
        level < db_->GetConfig()->GetSSTNumLvels(); level++) {
     for (const auto &sst_metadata : list_sst_metadata[level]) {
+      // Key is in range [smallest key, largest key] of this file, so this
+      // file may contain the key
       if (sst_metadata->smallest_key <= key &&
-          key <= sst_metadata->smallest_key) {
+          key <= sst_metadata->largest_key) {
         return false;
       }
     }

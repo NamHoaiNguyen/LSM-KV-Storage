@@ -4,9 +4,11 @@
 #include "third_party/toml.hpp"
 
 // libC++
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <iostream>
+#include <string_view>
 
 namespace fs = std::filesystem;
 
@@ -18,6 +20,13 @@ constexpr size_t KDefaultSSTBlockSize = 4 * 1024; // 4KB
 constexpr int kDefaultSSTNumLevels = 7;
 
 constexpr int kDefaultTotalTablesInMem = 1000;
+
+// Tests use their full data set and tests/test_stress_config.toml when env
+// KVS_STRESS_TEST = 1 (see tests/test_scale.h)
+bool IsStressTest() {
+  const char *value = std::getenv("KVS_STRESS_TEST");
+  return value && std::string_view(value) == "1";
+}
 
 } // namespace
 
@@ -41,6 +50,8 @@ bool Config::LoadConfigFromPath() {
   if (is_testing_) {
     if (invalid_config_) {
       config_path = (project_dir / "tests/test_invalid_config.toml").string();
+    } else if (IsStressTest()) {
+      config_path = (project_dir / "tests/test_stress_config.toml").string();
     } else {
       config_path = (project_dir / "tests/test_config.toml").string();
     }

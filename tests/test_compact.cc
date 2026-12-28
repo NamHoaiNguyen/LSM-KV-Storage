@@ -5,6 +5,7 @@
 #include "db/db_impl.h"
 #include "db/version.h"
 #include "db/version_manager.h"
+#include "test_scale.h"
 
 // libC++
 #include <filesystem>
@@ -55,7 +56,7 @@ TEST(CompactTest, CompactLv0Lvl1) {
   auto db = std::make_unique<db::DBImpl>(true /*is_testing*/);
   db->LoadDB("test");
   const Config *const config = db->GetConfig();
-  const int nums_elem_each_thread = 1000000;
+  const int nums_elem_each_thread = test::Scaled(1000000);
 
   unsigned int num_threads = std::thread::hardware_concurrency();
   if (num_threads == 0) {

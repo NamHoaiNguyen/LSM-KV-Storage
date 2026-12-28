@@ -2,8 +2,10 @@
 # Used to replace hardcoded values from macro definitions
 
 [lsm]
-# Per-memory table size limit (4MB)
-LSM_PER_MEM_SIZE_LIMIT = 33554432  # 32 * 1024 * 1024
+# Per-memory table size limit (4MB). It is 1/8 of the limit in
+# test_stress_config.toml, the same factor that tests use to scale down their
+# data (see tests/test_scale.h)
+LSM_PER_MEM_SIZE_LIMIT = 4194304  # 4 * 1024 * 1024
 
 # Maximum number of immutable memtables in memory
 MAX_IMMUTABLE_MEMTABLES_IN_MEMORY = 4
@@ -23,8 +25,17 @@ TOTAL_BG_THREADS = 12
 # Total number of Table cached
 TOTAL_TABLES_CACHE = 1000 # This should be less than limitation of file descriptors
 
-# Total number of Blocks in each cache
-TOTAL_BLOCKS_EACH_CACHE = 20000
+# Total number of Blocks in each cache (capacity of one shard of block cache).
+# Block data kept by a full block cache is about
+#   TOTAL_BLOCKS_CACHE * TOTAL_BLOCKS_EACH_CACHE * SST_BLOCK_SIZE
+#   = 5 * 2500 * 4KB = 50MB
+# It is more than that when entries are large: a block is only finished when
+# it has reached SST_BLOCK_SIZE.
+# The value is 1/8 of the one in test_stress_config.toml, the same factor that
+# tests use to scale down their data (see tests/test_scale.h). So tests that
+# read a lot still have more blocks than the cache is able to keep, and
+# eviction is still exercised.
+TOTAL_BLOCKS_EACH_CACHE = 2500
 
-# Total number of Block cache
+# Total number of Block cache (number of shards of block cache)
 TOTAL_BLOCKS_CACHE = 5

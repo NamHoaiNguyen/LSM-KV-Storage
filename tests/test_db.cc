@@ -5,6 +5,7 @@
 #include "db/memtable.h"
 #include "db/skiplist.h"
 #include "db/version_manager.h"
+#include "test_scale.h"
 
 // libC++
 #include <chrono>
@@ -179,7 +180,7 @@ TEST(DBTest, ConcurrencyPutAndGetLargeKeyValue) {
   db->LoadDB("test");
   const Config *const config = db->GetConfig();
 
-  const int nums_elem_each_thread = 100000;
+  const int nums_elem_each_thread = test::Scaled(100000);
 
   unsigned int num_threads = std::thread::hardware_concurrency();
   if (num_threads == 0) {
@@ -265,7 +266,7 @@ TEST(DBTest, SequentialConcurrentPutDeleteGet) {
 
   ClearAllSstFiles(db.get());
 
-  const int nums_elem_each_thread = 1000000;
+  const int nums_elem_each_thread = test::Scaled(1000000);
   unsigned int num_threads = std::thread::hardware_concurrency();
   if (num_threads == 0) {
     // std::thread::hardware_concurrency() might return 0 if sys info not
@@ -406,7 +407,7 @@ TEST(DBTest, LRUTableReaderCache) {
 
   ClearAllSstFiles(db.get());
 
-  const int nums_elem_each_thread = 4000000;
+  const int nums_elem_each_thread = test::Scaled(4000000);
   unsigned int num_threads = std::thread::hardware_concurrency();
   if (num_threads == 0) {
     // std::thread::hardware_concurrency() might return 0 if sys info not
@@ -465,7 +466,7 @@ TEST(DBTest, RecoverDB) {
   auto db = std::make_unique<db::DBImpl>(true /*is_testing*/);
   db->LoadDB("test");
 
-  const int nums_elem_each_thread = 1000000;
+  const int nums_elem_each_thread = test::Scaled(1000000);
   unsigned int num_threads = std::thread::hardware_concurrency();
   if (num_threads == 0) {
     // std::thread::hardware_concurrency() might return 0 if sys info not
@@ -538,7 +539,7 @@ TEST(DBTest, MultipleDB) {
   auto db1 = std::make_unique<db::DBImpl>(true /*is_testing*/);
   db1->LoadDB("test1");
 
-  const int nums_elem_each_thread = 100000;
+  const int nums_elem_each_thread = test::Scaled(100000);
   unsigned int num_threads = std::thread::hardware_concurrency();
   if (num_threads == 0) {
     // std::thread::hardware_concurrency() might return 0 if sys info not

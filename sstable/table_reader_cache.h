@@ -17,6 +17,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace kvs {
 
@@ -48,10 +49,12 @@ public:
   TableReaderCache(TableReaderCache &&) = delete;
   TableReaderCache &operator=(TableReaderCache &&) = delete;
 
-  db::GetStatus
-  GetValue(std::string_view key, TxnId txn_id, SSTId table_id,
-           uint64_t file_size,
-           const sstable::BlockReaderCache *const block_reader_cache) const;
+  // block_reader_caches are all shards of block cache (empty if block cache
+  // is disabled)
+  db::GetStatus GetValue(std::string_view key, TxnId txn_id, SSTId table_id,
+                         uint64_t file_size,
+                         const std::vector<std::unique_ptr<BlockReaderCache>>
+                             &block_reader_caches) const;
 
   std::shared_ptr<LRUTableItem>
   AddNewTableReaderThenGet(SSTId table_id,
@@ -67,9 +70,18 @@ public:
   // It is safe to call this method many times, but NOT concurrently.
   void Shutdown();
 
+  // For testing
+  size_t GetFreeListSize() const;
+
 private:
   // NOT THREAD-SAFE
-  void Evict() const;
+  // Remove a table that nobody uses from cache. Return false if there is no
+  // such table.
+  bool Evict() const;
+
+  // NOT THREAD-SAFE
+  // Add table into free_list_, if it hasn't been there yet
+  void AddToFreeList(SSTId table_id) const;
 
   void ExecuteBgThread() const;
 
@@ -78,7 +90,13 @@ private:
   mutable std::unordered_map<SSTId, std::shared_ptr<LRUTableItem>>
       table_readers_cache_;
 
+  // Tables that are candidates of eviction. Each table has at most 1 entry.
+  // An entry can be stale (table is in use again or isn't in cache anymore),
+  // Evict() takes care of it.
   mutable std::list<SSTId> free_list_;
+
+  // Tables that have an entry in free_list_
+  mutable std::unordered_set<SSTId> tables_in_free_list_;
 
   mutable std::shared_mutex mutex_;
 

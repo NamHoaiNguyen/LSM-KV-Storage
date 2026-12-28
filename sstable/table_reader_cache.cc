@@ -59,8 +59,13 @@ std::shared_ptr<LRUTableItem> TableReaderCache::AddNewTableReaderThenGet(
     SSTId table_id, std::shared_ptr<LRUTableItem> lru_table_item,
     bool add_then_get) const {
   std::scoped_lock rwlock(mutex_);
-  if (table_readers_cache_.size() >= capacity_) {
-    Evict();
+  // Make room for the new table. Tables in use can't be evicted, so the cache
+  // can get over its capacity. That is why more than 1 table may have to
+  // leave.
+  while (table_readers_cache_.size() >= capacity_) {
+    if (!Evict()) {
+      break;
+    }
   }
 
   bool success =
@@ -76,34 +81,51 @@ std::shared_ptr<LRUTableItem> TableReaderCache::AddNewTableReaderThenGet(
 
   if (iterator->second->GetRefCount() < 1) {
     // This TableReader should be put in free_list_
-    free_list_.push_back(table_id);
+    AddToFreeList(table_id);
   }
 
   return iterator->second;
 }
 
 // NOT THREAD-SAFE
-void TableReaderCache::Evict() const {
-  if (free_list_.empty() || table_readers_cache_.empty()) {
-    return;
-  }
-
-  SSTId table_id = free_list_.front();
+bool TableReaderCache::Evict() const {
   while (!free_list_.empty() && !table_readers_cache_.empty()) {
-    table_id = free_list_.front();
+    SSTId table_id = free_list_.front();
     auto iterator = table_readers_cache_.find(table_id);
     free_list_.pop_front();
+    // If this table is still in use, it is added again when it is released
+    tables_in_free_list_.erase(table_id);
 
     if (iterator != table_readers_cache_.end() &&
         iterator->second->ref_count_.load() < 1) {
-      table_readers_cache_.erase(table_id);
+      // Only this table leaves. Other tables that nobody uses stay in cache
+      // (and in free_list_) until room is needed again.
+      table_readers_cache_.erase(iterator);
+      return true;
     }
   }
+
+  return false;
 }
 
 void TableReaderCache::AddVictim(SSTId table_id) const {
   std::scoped_lock rwlock(mutex_);
-  free_list_.push_back(table_id);
+  AddToFreeList(table_id);
+}
+
+// NOT THREAD-SAFE
+void TableReaderCache::AddToFreeList(SSTId table_id) const {
+  // A table is released after EACH operation that uses it (read, compaction),
+  // while entries of free_list_ are only removed when cache is full. So only 1
+  // entry is kept for each table, otherwise free_list_ grows forever.
+  if (tables_in_free_list_.insert(table_id).second) {
+    free_list_.push_back(table_id);
+  }
+}
+
+size_t TableReaderCache::GetFreeListSize() const {
+  std::shared_lock rlock(mutex_);
+  return free_list_.size();
 }
 
 void TableReaderCache::ExecuteBgThread() const {
@@ -139,14 +161,15 @@ void TableReaderCache::ExecuteBgThread() const {
 
 db::GetStatus TableReaderCache::GetValue(
     std::string_view key, TxnId txn_id, SSTId table_id, uint64_t file_size,
-    const sstable::BlockReaderCache *const block_reader_cache) const {
+    const std::vector<std::unique_ptr<BlockReaderCache>> &block_reader_caches)
+    const {
   db::GetStatus status;
 
   std::shared_ptr<LRUTableItem> lru_table_item = GetLRUTableItem(table_id);
   if (lru_table_item && lru_table_item->GetTableReader()) {
     // if table reader had already been in cache
     status = lru_table_item->table_reader_->GetValue(
-        key, txn_id, block_reader_cache, lru_table_item->GetTableReader());
+        key, txn_id, block_reader_caches, lru_table_item->GetTableReader());
     {
       std::scoped_lock rwlock_bg(bg_mutex_);
       victim_queue_.push(lru_table_item);
@@ -170,7 +193,7 @@ db::GetStatus TableReaderCache::GetValue(
   auto new_lru_table_item = std::make_shared<LRUTableItem>(
       table_id, std::move(new_table_reader), this);
   status = new_lru_table_item->GetTableReader()->GetValue(
-      key, txn_id, block_reader_cache, new_lru_table_item->GetTableReader());
+      key, txn_id, block_reader_caches, new_lru_table_item->GetTableReader());
 
   {
     std::scoped_lock rwlock_bg(bg_mutex_);

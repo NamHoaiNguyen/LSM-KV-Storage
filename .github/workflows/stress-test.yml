@@ -1,0 +1,50 @@
+name: Stress Tests (full data set)
+
+# Tests run with a reduced data set in "CI/CD with Build and Tests". This
+# workflow runs them with their full data set (KVS_STRESS_TEST = 1), which takes
+# much longer, so it isn't executed for each change.
+on:
+  schedule:
+    - cron: "0 18 * * 6" # Every Saturday at 18:00 UTC
+  workflow_dispatch: # Manual trigger
+
+jobs:
+  stress-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    env:
+      KVS_STRESS_TEST: "1"
+
+    steps:
+      # Step 1: Checkout repository
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      # Step 2: Install dependencies
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake libgtest-dev rapidjson-dev
+          cd /usr/src/gtest
+          sudo cmake .
+          sudo make
+          sudo cp lib/*.a /usr/lib
+
+      # Step 3: Build project
+      - name: Build project
+        run: |
+          mkdir -p build
+          cd build
+          cmake ..
+          make -j$(nproc)
+
+      # Step 4: Run all Google Tests with full data set
+      - name: Run Tests
+        run: |
+          cd build/tests
+          # Assuming your test executables are prefixed with "test_"
+          for test_exec in test_*; do
+            echo "Running $test_exec"
+            ./$test_exec
+          done

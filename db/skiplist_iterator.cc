@@ -54,11 +54,10 @@ void SkipListIterator::Seek(std::string_view key) {
     return;
   }
 
+  // FindLowerBoundNode() already returns the first node whose key is greater
+  // than or equal to "key" (or nullptr if there is no such node, which leaves
+  // the iterator invalid). Moving forward once more would skip that node.
   node_ = skiplist_->FindLowerBoundNode(key);
-  if (node_ && node_->key_ == key) {
-    return;
-  }
-  node_ = node_->forward_[0];
 }
 
 void SkipListIterator::SeekToFirst() {

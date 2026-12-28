@@ -1,0 +1,36 @@
+# Project Configuration File for tests with full data set
+# (used when env KVS_STRESS_TEST = 1)
+# Used to replace hardcoded values from macro definitions
+
+[lsm]
+# Per-memory table size limit (32MB)
+LSM_PER_MEM_SIZE_LIMIT = 33554432  # 32 * 1024 * 1024
+
+# Maximum number of immutable memtables in memory
+MAX_IMMUTABLE_MEMTABLES_IN_MEMORY = 4
+# Block size (4KB)
+SST_BLOCK_SIZE = 4096  # 4 * 1024
+
+# Number of SST levels
+LSM_SST_NUM_LEVELS = 7
+
+# Maximum number of SST level-0 files before triggering compaction
+LVL0_COMPACTION_TRIGGER = 6
+
+[cache]
+# Total background threads
+TOTAL_BG_THREADS = 12
+
+# Total number of Table cached
+TOTAL_TABLES_CACHE = 1000 # This should be less than limitation of file descriptors
+
+# Total number of Blocks in each cache (capacity of one shard of block cache).
+# Block data kept by a full block cache is about
+#   TOTAL_BLOCKS_CACHE * TOTAL_BLOCKS_EACH_CACHE * SST_BLOCK_SIZE
+#   = 5 * 20000 * 4KB = 400MB
+# It is more than that when entries are large: a block is only finished when
+# it has reached SST_BLOCK_SIZE.
+TOTAL_BLOCKS_EACH_CACHE = 20000
+
+# Total number of Block cache (number of shards of block cache)
+TOTAL_BLOCKS_CACHE = 5
