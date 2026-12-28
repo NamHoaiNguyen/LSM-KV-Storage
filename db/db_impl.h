@@ -9,10 +9,12 @@
 #include <cassert>
 #include <cmath>
 #include <condition_variable>
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <queue>
@@ -114,11 +116,31 @@ private:
   // trash_files_mutex_ MUST be held when calling this method.
   void RemoveTrashFiles();
 
-  // Flush all immutable memtables of a version to SSTs
-  void FlushMemTableJob(uint64_t version);
+  // Ask the flush job to flush immutable memtables of a version. Versions
+  // MUST be passed in ascending order.
+  // mutex_ MUST be held when calling this method.
+  void ScheduleFlush(uint64_t version);
 
-  void CreateNewSST(const BaseMemTable *immutable_memtable,
-                    VersionEdit *version_edit, std::latch &work_done);
+  // Flush versions that are waiting, one after another, oldest first.
+  // Only 1 job of this kind exists at a time.
+  void FlushMemTableJob();
+
+  // Flush all immutable memtables of a version to SSTs. Return false if it
+  // failed. In that case memtables are still in memory and nothing changed.
+  // It MUST only be called by FlushMemTableJob.
+  bool FlushMemTables(uint64_t version);
+
+  // Work of 1 flush that is shared by the flush job and its helpers
+  struct FlushTask;
+
+  // Create SSTs for memtables of a flush that nobody works on yet, until none
+  // is left. It is executed by the flush job itself and, at the same time, by
+  // helper jobs of the thread pool.
+  void CreateSSTsOfFlush(std::shared_ptr<FlushTask> task);
+
+  // Write a memtable of a flush to its SST and add that SST to version_edit
+  // of the flush. If SST can't be created, nothing is added.
+  void CreateNewSST(FlushTask *task, size_t index);
 
   // void AddChangesToManifest(const VersionEdit *version_edit);
 
@@ -173,6 +195,17 @@ private:
   // (immutable_memtables_ list, levels_sst_info_)
   // std::shared_mutex immutable_memtables_mutex_;
   std::shared_mutex mutex_;
+
+  // Protect flush_versions_ and is_flush_job_scheduled_.
+  // Lock order: mutex_ first, then flush_mutex_.
+  std::mutex flush_mutex_;
+
+  // Versions whose immutable memtables are waiting to be flushed, oldest
+  // first. The first one is being flushed.
+  std::deque<uint64_t> flush_versions_;
+
+  // true if a FlushMemTableJob is in thread pool (waiting or running)
+  bool is_flush_job_scheduled_{false};
 
   std::condition_variable_any cv_;
 

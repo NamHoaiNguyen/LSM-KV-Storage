@@ -633,17 +633,173 @@ TEST(KnownBugsTest, CloseRemovesFilesOfFlushThatFailed) {
   fs::remove_all(DbDirectory(db_name));
 }
 
-// BUG: FlushMemTableJob occupies a thread of the thread pool while it waits
-// for its CreateNewSST jobs, which are executed by threads of the SAME pool
-// (1 FIFO queue, fixed number of threads). When writing is much faster than
-// flushing, flush jobs pile up in the queue in front of CreateNewSST jobs. As
-// soon as every thread executes a flush job, nobody is left to execute
-// CreateNewSST jobs: all flushes wait forever, and so does destructor of DB.
-// Nothing prevents that, because writers are never slowed down (see
-// DISABLED_WritesAreSlowedDownWhenFlushIsBehind).
+// FIXED BUG (regression test): flush jobs of different versions ran at the
+// same time, and nothing made them finish in the order of their versions.
+// When a newer flush finished before an older one:
+// - memtables of the newer flush were removed while memtables of the older one
+// were still in memory. DBImpl::Get looks at memtables before SSTs, so it
+// returned the OLD value of a key whose new value was already in a SST.
+// - SST of the newer flush could get a smaller id than SST of the older one.
+// SSTs of level 0 are searched from the biggest id, so the old value was
+// returned until compaction, even after DB was opened again.
+// Now versions are flushed one after another, oldest first.
+TEST(KnownBugsTest, ReadsSeeNewestValueWhileOlderFlushIsRunning) {
+  const std::string db_name = "test_known_bugs_flush_order";
+  fs::remove_all(DbDirectory(db_name));
+
+  uint64_t memtable_size_limit = 0;
+  {
+    db::Config config(true /*is_testing*/);
+    ASSERT_TRUE(config.LoadConfig());
+    memtable_size_limit = config.GetPerMemTableSizeLimit();
+  }
+
+  std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+  ASSERT_NE(db, nullptr);
+
+  const std::string key = "a_key_that_is_written_twice";
+
+  // First flush: old value of the key and many other keys, which make this
+  // flush slow. They fill half of a memtable, so no flush starts by itself.
+  db->Put(key, "old");
+  const std::string filler(64, 'f');
+  const uint64_t num_fillers =
+      (memtable_size_limit / 2) / (Key(0).size() + filler.size());
+  for (uint64_t i = 0; i < num_fillers; i++) {
+    db->Put(Key(static_cast<int>(i)), filler);
+  }
+  db->ForceFlushMemTable();
+
+  // Second flush: only new value of the key, it is very fast
+  db->Put(key, "new");
+  db->ForceFlushMemTable();
+
+  // Read the key until both flushes are finished. Each read MUST return the
+  // new value.
+  uint64_t num_reads = 0;
+  uint64_t num_stale_reads = 0;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  bool is_all_flushed = false;
+  while (!is_all_flushed && std::chrono::steady_clock::now() < deadline) {
+    is_all_flushed = (CountFlushRecords(db_name) >= 2);
+
+    const db::GetStatus status = db->Get(key);
+    num_reads++;
+    if (status.type != db::ValueType::PUT || status.value != "new") {
+      num_stale_reads++;
+    }
+  }
+  ASSERT_TRUE(is_all_flushed) << "Flushes didn't finish";
+  EXPECT_EQ(num_stale_reads, 0u)
+      << num_stale_reads << " of " << num_reads
+      << " reads didn't return the newest value of the key";
+
+  ExpectPut(db->Get(key), "new", "after both flushes");
+  db.reset();
+
+  db = OpenDb(db_name);
+  ASSERT_NE(db, nullptr);
+  ExpectPut(db->Get(key), "new", "after reopening");
+  db.reset();
+
+  fs::remove_all(DbDirectory(db_name));
+}
+
+// FIXED BUG (regression test): same bug as above, seen from another side. A
+// few keys are written again and again, each memtable has a newer value of
+// all of them. When flushes ran at the same time, ids of their SSTs were
+// mixed, and a SST with an old value could have a bigger id than the SST with
+// the newest one.
+TEST(KnownBugsTest, NewestValueWinsAfterManyFlushes) {
+  const std::string db_name = "test_known_bugs_flush_ids";
+  fs::remove_all(DbDirectory(db_name));
+
+  uint64_t memtable_size_limit = 0;
+  uint64_t max_immutable_memtables = 0;
+  {
+    db::Config config(true /*is_testing*/);
+    ASSERT_TRUE(config.LoadConfig());
+    memtable_size_limit = config.GetPerMemTableSizeLimit();
+    max_immutable_memtables = config.GetMaxImmuMemTablesInMem();
+  }
+
+  // Each round writes all keys and fills exactly 1 memtable
+  const int num_keys = 4;
+  const uint64_t num_flushes = 10;
+  const uint64_t num_rounds = num_flushes * max_immutable_memtables;
+  if (num_rounds * memtable_size_limit > 1024ull * 1024 * 1024) {
+    GTEST_SKIP() << "Memtables are too big, this test would need "
+                 << num_rounds * memtable_size_limit << " bytes of memory";
+  }
+
+  const auto value_of_round = [memtable_size_limit, num_keys](uint64_t round) {
+    std::string value = "round_" + std::to_string(round) + "_";
+    value.resize(memtable_size_limit / num_keys, 'v');
+    return value;
+  };
+
+  std::unique_ptr<db::DBImpl> db = OpenDb(db_name);
+  ASSERT_NE(db, nullptr);
+
+  for (uint64_t round = 0; round < num_rounds; round++) {
+    const std::string value = value_of_round(round);
+    for (int i = 0; i < num_keys; i++) {
+      db->Put(Key(i), value);
+    }
+  }
+
+  const bool is_all_flushed = WaitUntil(
+      [&db_name, num_flushes]() {
+        return CountFlushRecords(db_name) >= num_flushes;
+      },
+      std::chrono::seconds(60));
+  EXPECT_TRUE(is_all_flushed)
+      << "Only " << CountFlushRecords(db_name) << " of " << num_flushes
+      << " flushes finished";
+  if (!is_all_flushed) {
+    // Destructor of DB may never return, leak DB on purpose to let the test
+    // finish.
+    (void)db.release();
+    return;
+  }
+
+  // Compare the beginning of values only, to keep messages readable
+  const std::string newest = value_of_round(num_rounds - 1).substr(0, 16);
+  for (int i = 0; i < num_keys; i++) {
+    const db::GetStatus status = db->Get(Key(i));
+    ASSERT_TRUE(status.value.has_value()) << Key(i);
+    EXPECT_EQ(status.value.value().substr(0, 16), newest) << Key(i);
+  }
+  db.reset();
+
+  db = OpenDb(db_name);
+  ASSERT_NE(db, nullptr);
+  for (int i = 0; i < num_keys; i++) {
+    const db::GetStatus status = db->Get(Key(i));
+    ASSERT_TRUE(status.value.has_value()) << Key(i) << " after reopening";
+    EXPECT_EQ(status.value.value().substr(0, 16), newest)
+        << Key(i) << " after reopening";
+  }
+  db.reset();
+
+  fs::remove_all(DbDirectory(db_name));
+}
+
+// FIXED BUG (regression test): FlushMemTableJob occupied a thread of the
+// thread pool while it waited for its CreateNewSST jobs, which were executed
+// by threads of the SAME pool (1 FIFO queue, fixed number of threads). When
+// writing was much faster than flushing, flush jobs piled up in the queue in
+// front of CreateNewSST jobs. As soon as every thread executed a flush job,
+// nobody was left to execute CreateNewSST jobs: all flushes waited forever,
+// and so did destructor of DB.
+// Now only 1 flush job exists. It creates SSTs itself, other jobs of the pool
+// only help it when a thread is free.
 //
-// NOTE: this test depends on timing. A run that passes proves nothing.
-TEST(KnownBugsTest, DISABLED_FlushJobsDontBlockAllBackgroundThreads) {
+// NOTE: writers are still never slowed down (see
+// DISABLED_WritesAreSlowedDownWhenFlushIsBehind), so this test keeps up to
+// (number of threads + 8) x 4 memtables in memory.
+TEST(KnownBugsTest, FlushJobsDontBlockAllBackgroundThreads) {
   const std::string db_name = "test_known_bugs_flush_threads";
   fs::remove_all(DbDirectory(db_name));
 
