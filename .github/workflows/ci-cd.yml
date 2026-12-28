@@ -56,3 +56,61 @@ jobs:
             echo "Running $test_exec"
             ./$test_exec
           done
+
+  # Build with AddressSanitizer and run the tests that are known to be clean
+  # under it. It catches memory errors (use-after-free, out-of-bounds access,
+  # ...) that a normal build doesn't notice.
+  asan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      # Tests executed under AddressSanitizer.
+      # NOTE: Some tests aren't in this list yet:
+      # - test_block: BlockReaderIterator waits a fixed 5 seconds for a flush,
+      #   which isn't always enough when the build is instrumented
+      # - test_compact: needs too much time and memory when instrumented
+      # - test_db, test_version, test_sst, test_mergeIterator, test_skiplist:
+      #   have not been tried under AddressSanitizer yet
+      ASAN_TESTS: >-
+        test_config
+        test_manifest
+        test_memtable
+        test_skiplist_iterator_seek
+        test_stale_read_after_flush
+        test_empty_value
+        test_compact_key_lifetime
+        test_thread_pool
+        test_db_shutdown
+      # detect_stack_use_after_return=0: this check makes the tests far too
+      # slow (MemTableTest.LargeScalePutAndGet needs 2 seconds without it and
+      # more than 15 minutes with it).
+      # TODO: Remove detect_leaks=0 to also report memory leaks
+      ASAN_OPTIONS: detect_leaks=0:detect_stack_use_after_return=0
+
+    steps:
+      # Step 1: Checkout repository
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      # Step 2: Install dependencies (GoogleTest is fetched by CMake)
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake rapidjson-dev
+
+      # Step 3: Build tests with AddressSanitizer
+      - name: Build tests with AddressSanitizer
+        run: |
+          cmake -S . -B build-asan -DCMAKE_CXX_FLAGS="-fsanitize=address -fno-omit-frame-pointer"
+          cmake --build build-asan -j$(nproc) --target $ASAN_TESTS
+
+      # Step 4: Run tests. A test fails (non-zero exit code) as soon as
+      # AddressSanitizer reports an error.
+      - name: Run tests under AddressSanitizer
+        run: |
+          cd build-asan/tests
+          for test_exec in $ASAN_TESTS; do
+            echo "Running $test_exec"
+            ./$test_exec
+          done
