@@ -164,12 +164,16 @@ TableReader::TableReader(std::unique_ptr<TableReaderData> table_reader_data)
       block_index_(std::move(table_reader_data->block_index)),
       read_file_object_(std::move(table_reader_data->read_file_object)) {}
 
-db::GetStatus
-TableReader::GetValue(std::string_view key, TxnId txn_id,
-                      const sstable::BlockReaderCache *const block_reader_cache,
-                      const TableReader *const table_reader) const {
+db::GetStatus TableReader::GetValue(
+    std::string_view key, TxnId txn_id,
+    const std::vector<std::unique_ptr<BlockReaderCache>> &block_reader_caches,
+    const TableReader *const table_reader) const {
   auto [block_offset, block_size] = GetBlockOffsetAndSize(key);
 
+  // The block that contains key is only known here, so this is the place
+  // where shard of block cache is chosen
+  const BlockReaderCache *const block_reader_cache = GetBlockReaderCacheOfBlock(
+      block_reader_caches, {table_id_, block_offset});
   if (block_reader_cache) {
     // BlockCache is enabled
     return block_reader_cache->GetValue(key, txn_id, {table_id_, block_offset},

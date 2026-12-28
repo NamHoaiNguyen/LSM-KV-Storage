@@ -69,9 +69,17 @@ private:
   void Put_(std::string_view key, std::optional<std::string_view> value,
             TxnId txn_id, ValueType value_type);
 
-  // Get node at current 0 whose value is less than key.
-  // Also, if the operation is PUT or DELETE, each node whose key < key needed
-  // to find at each level needed to be found and be added into "updates" list
+  // Return the first node (at level 0) whose key is greater than or equal to
+  // "key", or nullptr if there is no such node. It is the same meaning as
+  // std::lower_bound, so the node that is returned is NOT a node whose key is
+  // less than "key": callers MUST NOT move forward once more.
+  // A key that is written many times has many nodes, and a new node is always
+  // put BEFORE older nodes of the same key. So the node that is returned is
+  // also the NEWEST one of its key.
+  // Also, if "updates" is given (PUT or DELETE), the last node whose key is
+  // less than "key" is put into "updates" for each level that is in use
+  // (levels below current_level_), or head node if there is no such node at
+  // that level. Levels above are not touched.
   std::shared_ptr<SkipListNode> FindLowerBoundNode(
       std::string_view key,
       std::vector<std::shared_ptr<SkipListNode>> *updates = nullptr) const;

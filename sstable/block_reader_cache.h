@@ -19,7 +19,9 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace kvs {
 
@@ -68,9 +70,18 @@ public:
   // It is safe to call this method many times, but NOT concurrently.
   void Shutdown();
 
+  // For testing
+  size_t GetFreeListSize() const;
+
 private:
   // NOT THREAD-SAFE
+  // Remove a block that nobody uses from cache. Return false if there is no
+  // such block.
   bool Evict() const;
+
+  // NOT THREAD-SAFE
+  // Add block into free_list_, if it hasn't been there yet
+  void AddToFreeList(std::pair<SSTId, BlockOffset> block_info) const;
 
   // Background thread that
   // add LRUBlockItem into cache
@@ -100,7 +111,15 @@ private:
 
   const int capacity_;
 
+  // Blocks that are candidates of eviction. Each block has at most 1 entry.
+  // An entry can be stale (block is in use again or isn't in cache anymore),
+  // Evict() takes care of it.
   mutable std::list<std::pair<SSTId, BlockOffset>> free_list_;
+
+  // Blocks that have an entry in free_list_
+  mutable std::unordered_set<std::pair<SSTId, BlockOffset>, pair_hash,
+                             pair_equal>
+      blocks_in_free_list_;
 
   struct ItemCache {
     std::pair<SSTId, BlockOffset> info;
@@ -128,6 +147,16 @@ private:
   // Become ready when background thread (ExecuteBgThread) has finished
   std::future<void> bg_thread_done_;
 };
+
+// Block cache is divided into many shards, each of them is a BlockReaderCache.
+// Return the shard that is responsible for a block, or nullptr if block cache
+// is disabled (there is no shard).
+// The shard is chosen based on identity of the block, NOT on the key that is
+// being looked up. So a block is always looked up in, and added into, the same
+// shard, no matter which of its keys is needed.
+const BlockReaderCache *GetBlockReaderCacheOfBlock(
+    const std::vector<std::unique_ptr<BlockReaderCache>> &block_reader_caches,
+    std::pair<SSTId, BlockOffset> block_info);
 
 } // namespace sstable
 

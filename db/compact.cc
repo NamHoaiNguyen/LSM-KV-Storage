@@ -134,8 +134,12 @@ Compact::GetOverlappingSSTLvl0(std::string_view smallest_key,
     }
 
     // Because smallest key and/or smallest key is updated, need another call to
-    // get all overlapping SST lvl0 files
-    GetOverlappingSSTLvl0(smallest_key, largest_key, oldest_sst_index);
+    // get all overlapping SST lvl0 files.
+    // NOTE: That call can update smallest key and/or largest key again, so its
+    // result MUST be returned. Otherwise the caller gets a range that doesn't
+    // cover all files in files_need_compaction_[0] and misses overlapping SST
+    // files at next level.
+    return GetOverlappingSSTLvl0(smallest_key, largest_key, oldest_sst_index);
   }
 
   return {smallest_key, largest_key};
@@ -374,8 +378,10 @@ bool Compact::IsBaseLevelForKey(std::string_view key) {
   for (int level = level_to_compact_ + 2;
        level < db_->GetConfig()->GetSSTNumLvels(); level++) {
     for (const auto &sst_metadata : list_sst_metadata[level]) {
+      // Key is in range [smallest key, largest key] of this file, so this
+      // file may contain the key
       if (sst_metadata->smallest_key <= key &&
-          key <= sst_metadata->smallest_key) {
+          key <= sst_metadata->largest_key) {
         return false;
       }
     }

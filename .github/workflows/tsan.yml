@@ -1,0 +1,78 @@
+name: ThreadSanitizer
+
+on:
+  push:
+    branches:
+      - main
+      - "**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch: # Manual trigger
+
+jobs:
+  # Build with ThreadSanitizer and run the tests that are known to be clean
+  # under it. It catches data races that a normal build doesn't notice.
+  tsan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      # Tests executed under ThreadSanitizer.
+      # NOTE: Some tests aren't in this list yet:
+      # - test_db_shutdown, test_empty_value, test_stale_read_after_flush:
+      #   ThreadSanitizer reports a data race. These tests call
+      #   DBImpl::GetImmutableMemTables() without holding the mutex of DB
+      #   while a flush job erases flushed memtables from that list
+      # - test_mergeIterator: needs too much time and memory when instrumented
+      # - test_db, test_version: need too much time when instrumented
+      #   (VersionTest.FreeObsoleteVersions alone doesn't finish in 15
+      #   minutes). VersionTest.GetFromSST also waits a fixed 5 seconds for a
+      #   flush, which isn't enough when the build is instrumented
+      # - test_compact, test_sst, test_block: have not been tried under
+      #   ThreadSanitizer yet
+      TSAN_TESTS: >-
+        test_thread_pool
+        test_config
+        test_manifest
+        test_memtable
+        test_skiplist
+        test_compact_key_lifetime
+      # halt_on_error=1: a test stops (non-zero exit code) at the first report
+      # of ThreadSanitizer instead of going on.
+      TSAN_OPTIONS: halt_on_error=1
+
+    steps:
+      # Step 1: Checkout repository
+      - name: Checkout code
+        uses: actions/checkout@v3
+
+      # Step 2: Install dependencies (GoogleTest is fetched by CMake)
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake rapidjson-dev
+
+      # Step 3: ThreadSanitizer of GCC 13 can't map its shadow memory when
+      # the kernel randomizes addresses with too many bits. Then every test
+      # aborts at start with "FATAL: ThreadSanitizer: unexpected memory
+      # mapping".
+      - name: Lower ASLR entropy for ThreadSanitizer
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      # Step 4: Build tests with ThreadSanitizer
+      - name: Build tests with ThreadSanitizer
+        run: |
+          cmake -S . -B build-tsan \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer"
+          cmake --build build-tsan -j$(nproc) --target $TSAN_TESTS
+
+      # Step 5: Run tests. A test fails (non-zero exit code) as soon as
+      # ThreadSanitizer reports a data race.
+      - name: Run tests under ThreadSanitizer
+        run: |
+          cd build-tsan/tests
+          for test_exec in $TSAN_TESTS; do
+            echo "Running $test_exec"
+            ./$test_exec
+          done

@@ -91,10 +91,12 @@ public:
   TableReader(TableReader &&) = delete;
   TableReader &operator=(TableReader &&) = delete;
 
-  db::GetStatus
-  GetValue(std::string_view key, TxnId txn_id,
-           const sstable::BlockReaderCache *const block_reader_cache,
-           const TableReader *const table_reader) const;
+  // block_reader_caches are all shards of block cache (empty if block cache
+  // is disabled). The shard is chosen based on the block that contains key.
+  db::GetStatus GetValue(
+      std::string_view key, TxnId txn_id,
+      const std::vector<std::unique_ptr<BlockReaderCache>> &block_reader_caches,
+      const TableReader *const table_reader) const;
 
   std::unique_ptr<BlockReader>
   CreateAndSetupDataForBlockReader(BlockOffset offset,

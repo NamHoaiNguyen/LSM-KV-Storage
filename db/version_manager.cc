@@ -90,11 +90,6 @@ void VersionManager::InitVersionWhenLoadingDb(
       latest_version_sst_info[level].push_back(sst_info);
     }
 
-    // Calcuate score ranking of each level
-    latest_levels_score[level] =
-        static_cast<double>(latest_version_sst_info[0].size()) /
-        static_cast<double>(config_->GetLvl0SSTCompactionTrigger());
-
     if (level >= 1) {
       // All SST files level >=1 must be sorted base on smallest key.
       // Note : Because files levels >= 1 don't overlap with each other, so use
@@ -106,6 +101,16 @@ void VersionManager::InitVersionWhenLoadingDb(
                 });
     }
   }
+
+  // Calculate score ranking of level 0.
+  // NOTE: ONLY level 0 has score, same as CreateNewVersion(). Its score is
+  // based on number of files and only L0 -> L1 compaction is supported. Other
+  // levels MUST keep score = 0. If they get score of level 0, DB thinks that
+  // they need compaction (which can't be done) and they win over level 0 when
+  // picking level to compact.
+  latest_levels_score[0] =
+      static_cast<double>(latest_version_sst_info[0].size()) /
+      static_cast<double>(config_->GetLvl0SSTCompactionTrigger());
 
   latest_version_ = std::move(new_version);
   // Each new version created has its refcount = 1

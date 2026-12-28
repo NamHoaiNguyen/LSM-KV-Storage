@@ -7,6 +7,24 @@
 #include "sstable/table_reader.h"
 #include "sstable/table_reader_cache.h"
 
+namespace {
+
+// Offsets of blocks of an SST are far from being random (they are around
+// multiples of block size), so all bits of sst id and block offset are mixed
+// (finalizer of MurmurHash3) to spread blocks evenly over shards.
+uint64_t HashBlock(std::pair<kvs::SSTId, kvs::BlockOffset> block_info) {
+  uint64_t hash = block_info.first * 0x9E3779B97F4A7C15ULL + block_info.second;
+  hash ^= hash >> 33;
+  hash *= 0xFF51AFD7ED558CCDULL;
+  hash ^= hash >> 33;
+  hash *= 0xC4CEB9FE1A85EC53ULL;
+  hash ^= hash >> 33;
+
+  return hash;
+}
+
+} // namespace
+
 namespace kvs {
 
 namespace sstable {
@@ -79,7 +97,7 @@ std::shared_ptr<LRUBlockItem> BlockReaderCache::AddNewBlockReaderThenGet(
 
   if (iterator->second->GetRefCount() < 1) {
     // This BlockReader should be put in free_list_
-    free_list_.push_back(block_info);
+    AddToFreeList(block_info);
   }
 
   return iterator->second;
@@ -87,31 +105,49 @@ std::shared_ptr<LRUBlockItem> BlockReaderCache::AddNewBlockReaderThenGet(
 
 // NOT THREAD-SAFE
 bool BlockReaderCache::Evict() const {
-  if (free_list_.empty() || block_reader_cache_.empty()) {
-    return false;
-  }
-
-  std::pair<SSTId, BlockOffset> block_info = free_list_.front();
-  assert(!free_list_.empty());
-  free_list_.pop_front();
-  auto iterator = block_reader_cache_.find(block_info);
-
-  while (iterator != block_reader_cache_.end() &&
-         iterator->second->GetRefCount() >= 1 && !free_list_.empty()) {
-    block_info = free_list_.front();
-    iterator = block_reader_cache_.find(block_info);
+  while (!free_list_.empty() && !block_reader_cache_.empty()) {
+    std::pair<SSTId, BlockOffset> block_info = free_list_.front();
     free_list_.pop_front();
+    blocks_in_free_list_.erase(block_info);
+
+    auto iterator = block_reader_cache_.find(block_info);
+    if (iterator == block_reader_cache_.end() ||
+        iterator->second->GetRefCount() >= 1) {
+      // Stale entry: this block isn't in cache anymore, or it is in use
+      // again. A block in use MUST stay in cache, it is added into free_list_
+      // again when it is released.
+      continue;
+    }
+
+    // Erase from cache
+    block_reader_cache_.erase(iterator);
+    return true;
   }
 
-  // Erase from cache
-  auto deleted = block_reader_cache_.erase(block_info);
-  return (deleted == 0) ? Evict() : true;
+  return false;
 }
 
 void BlockReaderCache::AddVictim(
     std::pair<SSTId, BlockOffset> block_info) const {
   std::scoped_lock rwlock(mutex_);
-  free_list_.push_back(block_info);
+  AddToFreeList(block_info);
+}
+
+// NOT THREAD-SAFE
+void BlockReaderCache::AddToFreeList(
+    std::pair<SSTId, BlockOffset> block_info) const {
+  // A block is released after EACH operation that uses it (each read that
+  // finds it in cache), while an entry of free_list_ is only removed when
+  // cache is full. So only 1 entry is kept for each block, otherwise
+  // free_list_ grows forever.
+  if (blocks_in_free_list_.insert(block_info).second) {
+    free_list_.push_back(block_info);
+  }
+}
+
+size_t BlockReaderCache::GetFreeListSize() const {
+  std::shared_lock rlock(mutex_);
+  return free_list_.size();
 }
 
 void BlockReaderCache::ExecuteBgThread() const {
@@ -187,6 +223,17 @@ BlockReaderCache::GetValue(std::string_view key, TxnId txn_id,
   }
 
   return status;
+}
+
+const BlockReaderCache *GetBlockReaderCacheOfBlock(
+    const std::vector<std::unique_ptr<BlockReaderCache>> &block_reader_caches,
+    std::pair<SSTId, BlockOffset> block_info) {
+  if (block_reader_caches.empty()) {
+    return nullptr;
+  }
+
+  return block_reader_caches[HashBlock(block_info) % block_reader_caches.size()]
+      .get();
 }
 
 } // namespace sstable
